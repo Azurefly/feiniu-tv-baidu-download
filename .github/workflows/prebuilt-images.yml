@@ -1,0 +1,72 @@
+name: Package prebuilt images
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing GitHub release tag, for example v1.0.0
+        required: true
+      source:
+        description: Source commit of the release
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: prebuilt-images-${{ inputs.release_tag }}
+
+jobs:
+  package:
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source }}
+          persist-credentials: false
+      - name: Build and export image
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          image="feiniu-tv-baidu-download:${RELEASE_TAG#v}-$ARCH"
+          docker build --platform "linux/$ARCH" --tag "$image" .
+          docker run --rm --network none --entrypoint python "$image" -c 'import app'
+          mkdir -p dist
+          docker save "$image" | gzip -1 > "dist/feiniu-tv-baidu-download-linux-$ARCH.tar.gz"
+          gzip -t "dist/feiniu-tv-baidu-download-linux-$ARCH.tar.gz"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: image-${{ matrix.arch }}
+          path: dist/*.tar.gz
+          compression-level: 0
+          retention-days: 1
+
+  upload:
+    needs: package
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: image-*
+          path: dist
+          merge-multiple: true
+      - name: Upload both images and their checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        working-directory: dist
+        run: |
+          sha256sum feiniu-tv-baidu-download-linux-amd64.tar.gz feiniu-tv-baidu-download-linux-arm64.tar.gz > SHA256SUMS
+          gh release upload "$RELEASE_TAG" feiniu-tv-baidu-download-linux-amd64.tar.gz feiniu-tv-baidu-download-linux-arm64.tar.gz SHA256SUMS --clobber
