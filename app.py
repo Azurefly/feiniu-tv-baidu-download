@@ -7,7 +7,7 @@ from pathlib import Path
 from flask import Flask, jsonify, request, send_from_directory
 from waitress import serve
 
-from catalog import Catalog, ServiceError, clean_share, explicit_seasons, normalize, safe_name, source_search
+from catalog import AipanError, Catalog, ServiceError, clean_share, explicit_seasons, normalize, safe_name, source_search
 from jobs import Baidu, Jobs
 
 STATIC = Path(__file__).parent / "static"
@@ -50,6 +50,7 @@ class Search:
                 return cached[1]
         hits = []
         completed = False
+        failure = None
         attempted = []
         for source, keyword in (("pansou", query), ("xiaokupan", query), ("pansou", title)):
             if (source, keyword) in attempted:
@@ -60,10 +61,13 @@ class Search:
             try:
                 hits.extend(source_search(source, keyword))
                 completed = True
-            except ServiceError:
-                continue
+            except AipanError as error:
+                if failure is None or error.connection_failed:
+                    failure = error
+                if error.connection_failed:
+                    break
         if not completed:
-            raise ServiceError("爱盼搜索暂时不可用。可以粘贴已有的百度网盘分享链接。")
+            raise failure or AipanError("搜索暂时不可用")
         unique = {}
         for item in hits:
             previous = unique.get(item["url"])

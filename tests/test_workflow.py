@@ -1,11 +1,14 @@
+import os
+import subprocess
 import tempfile
 import threading
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-from app import create_app
-from catalog import ServiceError, classify
+from app import Search, create_app
+from catalog import AipanError, classify, source_search
 
 
 class FakeBaidu:
@@ -157,6 +160,31 @@ class WorkflowTest(unittest.TestCase):
         check("EP07 上.mp4", ("match", "上"))
         check("第7期还有加更.mkv", ("match", "还有加更"))
         check("第7期上海特辑.mp4", ("review", ""))
+
+
+class AipanSearchTest(unittest.TestCase):
+    def test_tls_reset_is_reported_without_retrying_other_endpoints(self):
+        curl = subprocess.CompletedProcess([], 35, stdout="\n000", stderr="Connection reset by peer")
+        with patch("catalog.subprocess.run", return_value=curl) as run:
+            with self.assertRaisesRegex(AipanError, "HTTPS 握手失败.*curl 35"):
+                Search().get({"title": "现在就出发", "season": 4})
+        run.assert_called_once()
+
+    def test_upstream_http_error_is_distinct_from_network_reset(self):
+        curl = subprocess.CompletedProcess([], 0, stdout="unexpected\n403", stderr="")
+        with patch("catalog.subprocess.run", return_value=curl):
+            with self.assertRaisesRegex(AipanError, "HTTP 403"):
+                source_search("pansou", "公开课")
+
+    def test_proxy_is_scoped_to_search_subprocess_and_string_code_is_accepted(self):
+        proxy = "http://proxy.example:17896"
+        upstream = '{"code":"200","list":[{"name":"公开课","links":[{"service":"BAIDU","link":"https://pan.baidu.com/s/1test"}]}]}'
+        curl = subprocess.CompletedProcess([], 0, stdout=upstream + "\n200", stderr="")
+        with patch.dict(os.environ, {"AIPAN_HTTPS_PROXY": proxy}, clear=True):
+            with patch("catalog.subprocess.run", return_value=curl) as run:
+                self.assertEqual(len(source_search("pansou", "公开课")), 1)
+                self.assertNotIn("HTTPS_PROXY", os.environ)
+                self.assertEqual(run.call_args.kwargs["env"]["HTTPS_PROXY"], proxy)
 
 
 if __name__ == "__main__":

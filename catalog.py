@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 import re
 import subprocess
 import threading
@@ -28,6 +29,34 @@ class ServiceError(Exception):
         self.code = code
         self.baidu_code = baidu_code
         self.ambiguous = ambiguous
+
+
+class AipanError(ServiceError):
+    def __init__(self, message, connection_failed=False):
+        super().__init__("爱盼" + message + "。")
+        self.connection_failed = connection_failed
+
+
+AIPAN_CURL_FAILURES = {
+    5: "代理地址无法解析",
+    6: "域名无法解析",
+    7: "连接失败",
+    28: "搜索请求超时",
+    35: "HTTPS 握手失败，连接可能被网络重置",
+    60: "HTTPS 证书校验失败",
+    63: "返回数据超过搜索大小限制",
+    97: "出站代理握手失败",
+}
+
+
+def aipan_http_error(status):
+    if status in {401, 403}:
+        return AipanError(f"拒绝搜索请求（HTTP {status}），请检查站点访问权限")
+    if status == 407:
+        return AipanError("出站代理需要认证（HTTP 407）", connection_failed=True)
+    if status == 429:
+        return AipanError("搜索请求过于频繁（HTTP 429），请稍后重试")
+    return AipanError(f"搜索源返回 HTTP {status}")
 
 
 def normalize(value):
@@ -72,18 +101,45 @@ def clean_share(url, password=""):
 
 def source_search(source, query):
     payload = json.dumps({"name": query}, ensure_ascii=False)
+    proxy = os.getenv("AIPAN_HTTPS_PROXY", "").strip()
+    env = None
+    if proxy:
+        env = dict(os.environ, https_proxy=proxy, HTTPS_PROXY=proxy, no_proxy="", NO_PROXY="")
     try:
         result = subprocess.run([
-            "curl", "--disable", "--silent", "--show-error", "--fail",
-            "--max-time", "9", "--connect-timeout", "3", "--max-filesize", "2000000",
+            "curl", "--disable", "--silent", "--show-error",
+            "--max-time", "12", "--connect-timeout", "5", "--max-filesize", "2000000",
             "--header", "Content-Type: application/json", "--data-binary", "@-",
+            "--write-out", "\\n%{http_code}",
             f"https://search.aipan.me/api/sources/{source}",
-        ], input=payload, capture_output=True, text=True, timeout=11, check=True)
-        data = json.loads(result.stdout)
-        if not isinstance(data.get("list"), list) or data.get("code") not in {None, 200, 0}:
-            raise ValueError("unexpected search result")
-    except (subprocess.SubprocessError, ValueError, OSError, AttributeError) as error:
-        raise ServiceError("爱盼搜索源暂时不可用。") from error
+        ], input=payload, capture_output=True, text=True, timeout=14, env=env)
+    except subprocess.TimeoutExpired as error:
+        raise AipanError("搜索请求超时") from error
+    except (OSError, UnicodeError) as error:
+        raise AipanError("请求无法启动，或返回的字符编码无效") from error
+    body, _, status_text = result.stdout.rpartition("\n")
+    status = int(status_text) if status_text.isascii() and status_text.isdecimal() else 0
+    if not 200 <= status < 300 and status:
+        raise aipan_http_error(status)
+    if result.returncode:
+        message = AIPAN_CURL_FAILURES.get(result.returncode, "搜索连接异常")
+        raise AipanError(
+            f"{message}（curl {result.returncode}）",
+            connection_failed=result.returncode in {5, 6, 7, 35, 60, 97},
+        )
+    if not status:
+        raise AipanError("未返回 HTTP 状态")
+    try:
+        data = json.loads(body)
+    except ValueError as error:
+        raise AipanError("返回的内容不是搜索数据") from error
+    if not isinstance(data, dict):
+        raise AipanError("搜索返回格式已变化")
+    code = str(data.get("code"))
+    if code in {"401", "403", "429"}:
+        raise aipan_http_error(int(code))
+    if code not in {"None", "200", "0"} or not isinstance(data.get("list"), list):
+        raise AipanError("搜索源返回异常，或接口格式已变化")
     results = []
     for item in data["list"]:
         if not isinstance(item, dict) or not isinstance(item.get("links"), list):
