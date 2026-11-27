@@ -1,0 +1,436 @@
+import hashlib
+import json
+import os
+import re
+import shutil
+import sqlite3
+import stat
+import subprocess
+import tempfile
+import threading
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
+from pathlib import Path, PurePosixPath
+from urllib.parse import urlsplit
+
+from catalog import ServiceError, entries, parse_file, safe_name
+
+ERRORS = {
+    13003: "分享需要提取码，或提取码不正确。",
+    13004: "分享已失效、已取消或不存在。",
+    13041: "选择的文件已不属于这个分享。请重新查看目录。",
+    13061: "选中的文件已经变化。请重新查看目录。",
+    13071: "百度网盘正在处理其他转存，请稍后重试。",
+    13072: "超出百度网盘的单次转存数量限制。",
+    13073: "超出百度网盘的单次转存数量限制。",
+    42610: "百度网盘空间不足。",
+}
+
+
+class Baidu:
+    def __init__(self):
+        self.binary = os.getenv("BDPAN_COMMAND", "bdpan")
+        self.login_script = Path(os.getenv("BDPAN_LOGIN_SCRIPT", "/opt/baidu-drive/scripts/login.sh"))
+        self.version = os.getenv("BDPAN_SKILL_VERSION", "v1.7.8")
+
+    @staticmethod
+    def parse(output, returncode):
+        try:
+            data = json.loads(output)
+        except ValueError as error:
+            raise ServiceError("百度网盘工具未返回可识别的结果。", ambiguous=True) from error
+        if not isinstance(data, (dict, list)):
+            raise ServiceError("百度网盘工具返回了未知结果。", ambiguous=True)
+        if isinstance(data, list):
+            if returncode:
+                raise ServiceError("百度网盘工具执行失败。", ambiguous=True)
+            return data
+        details = data.get("data", data)
+        if not isinstance(details, dict):
+            details = {}
+        if details.get("status") in {"confirmation_required", "authorization_required", "authorization_pending"}:
+            raise ServiceError("请先连接百度网盘，或完成已经发起的百度授权。", 401)
+        if details.get("status") == "submitted":
+            return details
+        if returncode or data.get("code", 0) or data.get("errno", 0):
+            codes = (data.get("errno"), details.get("errno"), data.get("error"), data.get("code"))
+            detected = re.findall(r"(?<!\d)-?\d{1,7}(?!\d)", " ".join(map(str, codes))[:1200])
+            baidu_code = next((int(value) for value in detected if int(value) in ERRORS), None)
+            if baidu_code:
+                raise ServiceError(ERRORS[baidu_code], 422, baidu_code)
+            raise ServiceError("百度网盘操作未能确认。请检查授权、空间和分享状态。", ambiguous=True)
+        return data.get("data", data)
+
+    def run(self, *args, timeout=30, progress=None):
+        command = [
+            self.binary, *args, "--json", "--no-check-update",
+            "--auth-flow", "cli", "--skill-name", "baidu-drive", "--skill-version", self.version,
+        ]
+        try:
+            with tempfile.TemporaryFile() as output:
+                with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.DEVNULL) as process:
+                    try:
+                        if progress is None:
+                            process.wait(timeout)
+                        else:
+                            deadline = time.monotonic() + timeout
+                            while process.poll() is None:
+                                if time.monotonic() >= deadline:
+                                    raise subprocess.TimeoutExpired(command, timeout)
+                                try:
+                                    process.wait(timeout=0.75)
+                                except subprocess.TimeoutExpired:
+                                    progress()
+                    except BaseException:
+                        if process.poll() is None:
+                            process.kill()
+                        raise
+                    output.seek(0)
+                    raw = output.read(12_000_001)
+                    if len(raw) > 12_000_000:
+                        raise ServiceError("百度网盘返回结果过大，请缩小范围。", ambiguous=True)
+        except FileNotFoundError as error:
+            raise ServiceError("百度网盘工具未安装，请使用 Docker 部署。", 503) from error
+        except subprocess.TimeoutExpired as error:
+            raise ServiceError("百度网盘操作超时。", 504, ambiguous=True) from error
+        except OSError as error:
+            raise ServiceError("无法启动百度网盘工具。", 503) from error
+        return self.parse(raw, process.returncode)
+
+    def account(self):
+        data = self.run("whoami", timeout=12)
+        if not isinstance(data, dict):
+            raise ServiceError("无法确认百度网盘授权状态。")
+        return {"connected": data.get("authenticated") is True and data.get("has_valid_token") is True}
+
+    def authorize(self, confirmed):
+        args = ["bash", str(self.login_script)]
+        if confirmed:
+            args.append("--confirmed")
+        try:
+            call = subprocess.run(args, capture_output=True, timeout=25, text=True, stdin=subprocess.DEVNULL)
+            response = json.loads(call.stdout)
+            data = response["data"]
+            status = data["status"]
+        except (subprocess.SubprocessError, OSError, ValueError, TypeError, KeyError) as error:
+            raise ServiceError("无法获取百度授权状态。请检查容器内的百度网盘工具。") from error
+        if status == "authenticated" and not call.returncode and response.get("code") == 0:
+            return {"connected": True}
+        if status in {"authorization_required", "authorization_pending"}:
+            link = data.get("auth_url")
+            if isinstance(link, str):
+                parsed = urlsplit(link)
+                host = parsed.hostname or ""
+                if parsed.scheme == "https" and (host == "baidu.com" or host.endswith(".baidu.com")):
+                    return {"connected": False, "authorization_url": link}
+            return {"connected": False, "pending": True}
+        if status == "confirmation_required":
+            return {"connected": False}
+        raise ServiceError("无法开启百度授权。请确认工具版本和网络连接。")
+
+
+def relative_directory(value):
+    if not isinstance(value, str) or len(value) > 480:
+        raise ServiceError("NAS 子目录无效。", 400)
+    value = value.strip()
+    if value and any(not safe_name(part) for part in value.split("/")):
+        raise ServiceError("请输入影视目录内的相对路径，路径各层用 / 分隔。", 400)
+    return value
+
+
+def regular_size(path):
+    try:
+        info = path.lstat()
+        return info.st_size if stat.S_ISREG(info.st_mode) else None
+    except OSError:
+        return None
+
+
+def inside(root, path):
+    if not path.resolve().is_relative_to(root):
+        raise ServiceError("目录超出 NAS 影视根目录。", 422)
+    return path
+
+
+class Jobs:
+    def __init__(self, data, media, display_root, baidu):
+        self.database = data / "jobs.sqlite3"
+        self.media = media.resolve()
+        self.display_root = display_root.rstrip("/")
+        self.baidu = baidu
+        self.lock = threading.RLock()
+        self.transfer_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="transfer")
+        self.download_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="download")
+        self.active = set()
+        self.stop = threading.Event()
+        self.monitor = None
+        with self.db() as db:
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS jobs (
+                    id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL UNIQUE,
+                    created REAL NOT NULL, payload TEXT NOT NULL
+                )
+            """)
+        self.recover()
+
+    @contextmanager
+    def db(self):
+        with closing(sqlite3.connect(self.database, timeout=10)) as conn, conn:
+            yield conn
+
+    def put(self, job):
+        with self.db() as db:
+            db.execute("UPDATE jobs SET payload = ? WHERE id = ?", (json.dumps(job, ensure_ascii=False), job["id"]))
+
+    def get(self, key):
+        with self.db() as db:
+            row = db.execute("SELECT payload FROM jobs WHERE id = ?", (key,)).fetchone()
+        if row is None:
+            raise ServiceError("找不到这个任务。", 404)
+        return json.loads(row[0])
+
+    def list(self):
+        with self.db() as db:
+            rows = db.execute("SELECT payload FROM jobs ORDER BY created DESC LIMIT 100").fetchall()
+        return [json.loads(row[0]) for row in rows]
+
+    def recover(self):
+        with self.db() as db:
+            rows = db.execute("SELECT payload FROM jobs").fetchall()
+        for row in rows:
+            job = json.loads(row[0])
+            if job["state"] == "transferring":
+                job.update(state="transfer_pending", message="服务已重启，正在核对网盘里的文件。", check_until=time.time() + 120)
+                self.put(job)
+            if job["state"] in {"download_queued", "downloading", "verifying"}:
+                for item in job["files"]:
+                    if item["state"] != "done":
+                        item.update(state="failed", error="服务重启，可重试此文件。", received=0)
+                job.update(state="download_failed", message="下载已中断，可以重试未完成文件。")
+                self.put(job)
+
+    def start_monitor(self):
+        if self.monitor is None:
+            self.monitor = threading.Thread(target=self.watch_cloud, name="cloud-watch", daemon=True)
+            self.monitor.start()
+
+    def watch_cloud(self):
+        while not self.stop.wait(7):
+            for job in self.list():
+                if job["state"] == "transfer_pending" and job.get("check_until", 0) > time.time():
+                    self.schedule(job["id"], self.transfer_pool, self.check_transfer)
+
+    def schedule(self, key, pool, function, *args):
+        if function != self.check_transfer:
+            pool.submit(function, key, *args)
+            return
+        with self.lock:
+            if key in self.active:
+                return
+            self.active.add(key)
+
+        def task():
+            try:
+                function(key, *args)
+            finally:
+                with self.lock:
+                    self.active.discard(key)
+
+        pool.submit(task)
+
+    def transfer(self, url, password, files, title, suggested_destination):
+        fingerprint = hashlib.sha256(json.dumps([url, sorted(item["id"] for item in files)]).encode()).hexdigest()
+        with self.lock:
+            with self.db() as db:
+                row = db.execute("SELECT payload FROM jobs WHERE fingerprint = ?", (fingerprint,)).fetchone()
+                if row:
+                    job = json.loads(row[0])
+                else:
+                    key = uuid.uuid4().hex
+                    job = {
+                        "id": key, "title": title, "created": time.time(),
+                        "suggested_destination": suggested_destination,
+                        "state": "transferring", "message": "正在向百度网盘提交所选文件。",
+                        "cloud": f"/apps/bdpan/飞牛影视/{key}",
+                        "files": [{**file, "state": "waiting", "received": 0} for file in files],
+                    }
+                    db.execute("INSERT INTO jobs VALUES (?, ?, ?, ?)", (key, fingerprint, job["created"], json.dumps(job, ensure_ascii=False)))
+            if row and job["state"] != "transfer_failed":
+                return job
+            job.update(state="transferring", message="正在向百度网盘提交所选文件。")
+            self.put(job)
+            self.schedule(job["id"], self.transfer_pool, self.submit_transfer, url, password)
+        return self.get(job["id"])
+
+    def submit_transfer(self, key, url, password):
+        job = self.get(key)
+        args = ["transfer", "select", url, "--fsid", ",".join(file["id"] for file in job["files"]), "-d", job["cloud"]]
+        if password:
+            args.extend(("-p", password))
+        try:
+            outcome = self.baidu.run(*args, timeout=80)
+            job["upstream_id"] = str(outcome.get("task_id", "")) if isinstance(outcome, dict) else ""
+            job["message"] = "已提交转存，正在等百度网盘确认文件。"
+        except ServiceError as error:
+            job["message"] = str(error)
+            if not error.ambiguous:
+                job["state"] = "transfer_failed"
+                self.put(job)
+                return
+        job.update(state="transfer_pending", check_until=time.time() + 120)
+        self.put(job)
+        self.check_transfer(key)
+
+    def check_transfer(self, key):
+        job = self.get(key)
+        if job["state"] != "transfer_pending":
+            return
+        expected = {item["name"]: item for item in job["files"]}
+        directories = [job["cloud"]]
+        matches = {}
+        visited = set()
+        try:
+            while directories and len(visited) < 24 and len(matches) < len(expected):
+                directory = directories.pop()
+                if directory in visited:
+                    continue
+                visited.add(directory)
+                for raw in entries(self.baidu.run("ls", directory, timeout=12)):
+                    item = parse_file(raw)
+                    if not item:
+                        continue
+                    path = PurePosixPath(item["path"])
+                    if not path.is_relative_to(PurePosixPath(job["cloud"])) or path.parent != PurePosixPath(directory):
+                        continue
+                    if item["directory"] and len(path.parts) <= 10:
+                        directories.append(item["path"])
+                    elif item["name"] in expected and item["size"] == expected[item["name"]]["size"]:
+                        matches[item["name"]] = item["path"]
+        except ServiceError:
+            return
+        if len(matches) == len(expected):
+            for item in job["files"]:
+                item["remote"] = matches[item["name"]]
+            job.update(state="saved", message="所选文件已转存。可以下载到 NAS。")
+            self.put(job)
+
+    def recheck(self, key):
+        with self.lock:
+            job = self.get(key)
+            if job["state"] == "transfer_pending" and key not in self.active:
+                job["check_until"] = time.time() + 120
+                self.put(job)
+                self.schedule(key, self.transfer_pool, self.check_transfer)
+            return job
+
+    def download(self, key, destination):
+        with self.lock:
+            job = self.get(key)
+            if job["state"] in {"download_queued", "downloading", "verifying", "done"}:
+                return job
+            if job["state"] not in {"saved", "download_failed"}:
+                raise ServiceError("请等百度网盘确认转存完成。", 409)
+            destination = relative_directory(destination)
+            if job["state"] == "download_failed" and job["destination"] != destination:
+                raise ServiceError("重试会保留这批文件原来的 NAS 目录。", 409)
+            inside(self.media, self.media / destination)
+            job.update(destination=destination, state="download_queued", message="下载任务排队中。")
+            for item in job["files"]:
+                if item["state"] != "done":
+                    item.update(state="waiting", received=0, error="")
+            self.put(job)
+            self.schedule(key, self.download_pool, self.download_files)
+            return job
+
+    def download_files(self, key):
+        job = self.get(key)
+        try:
+            directory = inside(self.media, self.media / job["destination"])
+            directory.mkdir(parents=True, exist_ok=True)
+        except (OSError, ServiceError):
+            job.update(state="download_failed", message="无法写入 NAS 目录，请检查目录权限和挂载。")
+            self.put(job)
+            return
+        job.update(state="downloading", message="正在从百度网盘下载到 NAS。")
+        self.put(job)
+        for index, item in enumerate(job["files"]):
+            target = directory / item["name"]
+            if item["state"] == "done" and regular_size(target) == item["size"]:
+                continue
+            staged = self.media / ".nas-media-staging" / key / str(index) / item["name"]
+            try:
+                inside(self.media, target)
+                inside(self.media, staged)
+                staged.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                if target.exists() or target.is_symlink():
+                    if staged.exists() and target.samefile(staged) and regular_size(target) == item["size"]:
+                        item.update(state="done", received=item["size"], error="")
+                        self.put(job)
+                        staged.unlink(missing_ok=True)
+                        continue
+                    raise ServiceError("目标目录里已有同名文件。")
+                shutil.rmtree(staged.parent)
+                staged.parent.mkdir(mode=0o700)
+                item.update(state="downloading", received=0, error="")
+                self.put(job)
+
+                def progress():
+                    received = sum(
+                        regular_size(Path(directory) / name) or 0
+                        for directory, _, names in os.walk(staged.parent)
+                        for name in names
+                    )
+                    received = min(received, item["size"])
+                    if received != item["received"]:
+                        item["received"] = received
+                        self.put(job)
+
+                result = self.baidu.run("download", item["remote"], str(staged), timeout=86400, progress=progress)
+                if isinstance(result, dict) and result.get("status") == "submitted":
+                    raise ServiceError("下载工具尚未确认本地文件。")
+                if regular_size(staged) != item["size"]:
+                    raise ServiceError("下载后的文件大小与网盘记录不符。")
+                os.link(staged, target)
+                item.update(state="done", received=item["size"], error="")
+                self.put(job)
+                staged.unlink(missing_ok=True)
+            except (ServiceError, OSError) as error:
+                message = str(error) if isinstance(error, ServiceError) else "写入失败。请检查存储空间、同名文件和 NAS 目录权限。"
+                item.update(state="failed", error=message, received=0)
+                self.put(job)
+            finally:
+                try:
+                    if staged.parent.resolve().is_relative_to(self.media):
+                        shutil.rmtree(staged.parent, ignore_errors=True)
+                        staged.parent.parent.rmdir()
+                except OSError:
+                    pass
+        job.update(state="verifying", message="正在校验 NAS 上的实际文件。")
+        self.put(job)
+        for item in job["files"]:
+            if item["state"] == "done" and regular_size(directory / item["name"]) != item["size"]:
+                item.update(state="failed", received=0, error="NAS 目录里的文件缺失或大小不符。")
+        complete = all(item["state"] == "done" for item in job["files"])
+        job.update(
+            state="done" if complete else "download_failed",
+            message="所选文件已全部写入 NAS。" if complete else "有文件未完成，可以重试未完成文件。",
+        )
+        self.put(job)
+
+    def public(self, job):
+        state = job["state"]
+        destination = job.get("destination")
+        result = {
+            "id": job["id"], "title": job["title"], "created": job["created"],
+            "state": state, "message": job["message"],
+            "destination": destination, "cloud": job["cloud"],
+            "suggested_destination": job.get("suggested_destination", ""),
+            "files": [{key: file.get(key) for key in ("name", "state", "size", "received", "error")} for file in job["files"]],
+        }
+        if destination is not None:
+            result["save_path"] = str(PurePosixPath(self.display_root) / destination)
+        if state == "transfer_pending":
+            result["can_recheck"] = job.get("check_until", 0) <= time.time()
+        return result

@@ -1,0 +1,469 @@
+"use strict";
+
+const $ = (id) => document.getElementById(id);
+const state = {
+  candidates: [], filters: {}, current: null, sequence: 0,
+  jobs: [], jobSignature: "", root: "", drafts: new Map(), expanded: new Set(),
+};
+const labels = {
+  transferring: "转存中", transfer_pending: "等待网盘确认", transfer_failed: "转存失败",
+  saved: "已转存 · 待下载", download_queued: "下载排队", downloading: "下载中",
+  verifying: "校验文件", done: "已完成", download_failed: "下载未完成",
+};
+
+function element(tag, className, content) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (content !== undefined) node.textContent = content;
+  return node;
+}
+
+function button(text, className, action) {
+  const node = element("button", className, text);
+  node.type = "button";
+  node.addEventListener("click", action);
+  return node;
+}
+
+function message(id, value, error = false) {
+  const node = $(id);
+  node.textContent = value;
+  node.classList.toggle("error", error);
+}
+
+function bytes(size) {
+  if (size == null) return "大小未知";
+  let index = 0;
+  for (; size >= 1024 && index < 3; index += 1) size /= 1024;
+  return new Intl.NumberFormat("zh-CN", { maximumFractionDigits: index ? 1 : 0 }).format(size) + " " + ["B", "KB", "MB", "GB"][index];
+}
+
+async function api(path, body) {
+  const response = await fetch(path, body === undefined ? {} : {
+    method: "POST", headers: { "Content-Type": "application/json", "X-NAS-Media": "1" }, body: JSON.stringify(body),
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const error = new Error(data.error || (response.status === 401 ? "页面登录已失效。" : "服务暂时不可用，请稍后重试。"));
+    error.status = response.status;
+    error.baiduCode = data.baidu_code;
+    throw error;
+  }
+  return data;
+}
+
+function filterValues() {
+  return {
+    title: $("title").value.trim(),
+    season: $("season").value ? Number($("season").value) : null,
+    episode: $("episode").value ? Number($("episode").value) : null,
+  };
+}
+
+function showCandidates() {
+  const container = $("results");
+  container.replaceChildren();
+  $("result-count").textContent = state.candidates.length ? state.candidates.length + " 条分享" : "";
+  for (const candidate of state.candidates) {
+    const row = element("article", "result-row");
+    const details = element("div");
+    details.append(
+      element("strong", "", candidate.title),
+      element("p", "quiet", candidate.source === "manual" ? "手动添加 · 百度网盘" : "爱盼 · 百度网盘"),
+    );
+    const selected = state.current?.candidate.id === candidate.id;
+    const open = button(selected ? "查看中" : "查看文件", "secondary" + (selected ? " active" : ""), () => openCandidate(candidate));
+    row.append(details, open);
+    container.append(row);
+  }
+}
+
+function closeBrowser() {
+  state.current = null;
+  state.sequence += 1;
+  $("browser").hidden = true;
+  showCandidates();
+}
+
+async function openCandidate(candidate) {
+  if (state.current?.candidate.id === candidate.id) {
+    $("browser").scrollIntoView({ block: "start" });
+    return;
+  }
+  state.current = {
+    candidate, folders: [], selected: new Map(), decisions: new Map(), pages: new Map(), confirmed: new Map(),
+  };
+  $("browser").hidden = false;
+  $("browser-title").textContent = candidate.title;
+  $("browse-password").value = "";
+  $("code-form").hidden = true;
+  $("files").replaceChildren();
+  $("pagination").hidden = true;
+  showSelection();
+  showCandidates();
+  $("browser").scrollIntoView({ block: "start" });
+  await loadFiles();
+}
+
+function showBreadcrumbs(current) {
+  const crumbs = $("breadcrumbs");
+  crumbs.replaceChildren(button("分享目录", "link-button", () => navigate([])));
+  current.folders.forEach((folder, index) => {
+    crumbs.append(element("span", "", "/"));
+    if (index === current.folders.length - 1) crumbs.append(element("span", "", folder.name));
+    else crumbs.append(button(folder.name, "link-button", () => navigate(current.folders.slice(0, index + 1))));
+  });
+}
+
+function navigate(folders) {
+  if (!state.current) return;
+  state.current.folders = folders;
+  loadFiles();
+}
+
+async function loadFiles({ page = 1, scan = false, password } = {}) {
+  const current = state.current;
+  if (!current) return;
+  const token = ++state.sequence;
+  const folder = current.folders.at(-1);
+  $("files").replaceChildren();
+  $("pagination").hidden = true;
+  $("scan").disabled = true;
+  $("code-form").hidden = true;
+  showBreadcrumbs(current);
+  message("files-message", scan ? "正在查看子目录，可能需要片刻…" : "正在读取分享目录…");
+  try {
+    const result = await api("/api/candidates/" + current.candidate.id + "/files", {
+      ...state.filters, folder_id: folder?.id ?? null, page, scan, ...(password ? { password } : {}),
+    });
+    if (token !== state.sequence) return;
+    current.pages.set(folder?.id ?? "", page);
+    for (const file of result.files) {
+      if (file.edition) current.confirmed.set(file.id, file);
+    }
+    const editionCounts = new Map();
+    for (const item of current.confirmed.values()) {
+      editionCounts.set(item.edition, (editionCounts.get(item.edition) || 0) + 1);
+    }
+    for (const [id, value] of current.selected) {
+      if (!current.decisions.has(id) && editionCounts.get(value.edition) > 1) current.selected.delete(id);
+    }
+    for (const file of result.files) {
+      if (file.suggested && editionCounts.get(file.edition) === 1 && !current.decisions.has(file.id)) {
+        current.selected.set(file.id, file);
+      } else if (file.edition && editionCounts.get(file.edition) > 1 && file.kind === "match") {
+        file.kind = "review";
+      }
+    }
+    renderFiles(current, result.files);
+    message("files-message", result.partial ? "部分目录尚未扫描，可逐层打开查看。"
+      : !result.files.length ? "这个目录里没有可显示的文件。" : "");
+    const pagination = $("pagination");
+    pagination.replaceChildren();
+    if (!scan && (page > 1 || result.more)) {
+      if (page > 1) pagination.append(button("上一页", "secondary", () => loadFiles({ page: page - 1 })));
+      pagination.append(element("span", "quiet", "第 " + page + " 页"));
+      if (result.more) pagination.append(button("下一页", "secondary", () => loadFiles({ page: page + 1 })));
+      pagination.hidden = false;
+    }
+    $("code-form").reset();
+  } catch (error) {
+    if (token !== state.sequence) return;
+    message("files-message", error.message, true);
+    if (error.baiduCode === 13003) $("code-form").hidden = false;
+  } finally {
+    if (token === state.sequence) {
+      $("scan").disabled = false;
+      showSelection();
+    }
+  }
+}
+
+function showSelection() {
+  const files = Array.from(state.current?.selected.values() ?? []);
+  const count = files.length;
+  const total = files.reduce((sum, file) => sum + file.size, 0);
+  $("selected-summary").textContent = count ? "已选 " + count + " 个文件 · " + bytes(total) : "请选择文件";
+  $("transfer").textContent = count ? "转存所选 " + count + " 个" : "转存所选";
+  $("transfer").disabled = count === 0 || count > 80 || Boolean(state.current?.sending);
+  if (count > 80) $("selected-summary").textContent += " · 每次最多 80 个";
+}
+
+function renderFiles(current, files) {
+  const container = $("files");
+  container.replaceChildren();
+  for (const [kind, label] of [["folder", "子目录"], ["match", "明确匹配"], ["review", "待确认"], ["other", "其他文件"]]) {
+    const items = files.filter((item) => item.kind === kind);
+    if (items.length === 0) continue;
+    const group = element("details", "file-group");
+    group.open = kind !== "other";
+    group.append(element("summary", "", label + " · " + items.length));
+    for (const file of items) {
+      const entry = element(file.directory ? "div" : "label", "file-entry" + (file.directory ? " folder" : ""));
+      const name = element("span");
+      name.append(element("strong", "", file.name), element("span", "quiet", file.edition ? file.edition + " · " + file.path : file.path));
+      if (file.directory) {
+        entry.append(name, button("打开", "secondary", () => navigate([...current.folders, file])));
+      } else {
+        const checkbox = document.createElement("input");
+        checkbox.type = "checkbox";
+        checkbox.checked = current.selected.has(file.id);
+        checkbox.disabled = file.size == null;
+        checkbox.addEventListener("change", () => {
+          current.decisions.set(file.id, checkbox.checked);
+          if (checkbox.checked) current.selected.set(file.id, file);
+          else current.selected.delete(file.id);
+          showSelection();
+        });
+        entry.append(checkbox, name, element("span", "size", bytes(file.size)));
+      }
+      group.append(entry);
+    }
+    container.append(group);
+  }
+}
+
+function updateJobs(jobs, root) {
+  state.jobs = jobs;
+  state.root = root || state.root;
+  $("job-count").textContent = jobs.length ? jobs.length + " 个任务" : "";
+  message("jobs-message", jobs.length ? "" : "暂无任务。勾选文件并转存后，任务会出现在这里。");
+  const signature = JSON.stringify(jobs);
+  if (signature === state.jobSignature || $("jobs").contains(document.activeElement) && document.activeElement.tagName === "INPUT") return;
+  state.jobSignature = signature;
+  $("jobs").replaceChildren(...jobs.map(renderJob));
+}
+
+function renderJob(job) {
+  const card = element("article", "job" + (job.state === "done" ? " finished" : ""));
+  const head = element("div", "job-head");
+  const failed = job.state.endsWith("_failed");
+  head.append(element("h3", "", job.title), element("span", "badge" + (failed ? " failed" : job.state === "done" ? " done" : ""), labels[job.state] || job.state));
+  card.append(head, element("p", "note", job.message));
+  if (job.destination !== null) {
+    const total = job.files.reduce((sum, file) => sum + file.size, 0);
+    const received = job.files.reduce((sum, file) => sum + (file.received || 0), 0);
+    const done = job.files.filter((file) => file.state === "done").length;
+    const value = job.state === "done" ? 100 : total ? Math.min(99, Math.floor(received / total * 100)) : 0;
+    const bar = document.createElement("progress");
+    bar.max = 100;
+    bar.value = value;
+    bar.setAttribute("aria-label", job.title + " 下载进度");
+    const caption = element("div", "progress-caption");
+    caption.append(element("span", "", value + "% · " + bytes(received) + " / " + bytes(total)), element("span", "", done + " / " + job.files.length + " 个完成"));
+    card.append(bar, caption, element("p", "note", job.save_path));
+  }
+  const fileList = element("details");
+  fileList.open = failed || state.expanded.has(job.id);
+  fileList.append(element("summary", "", "所选 " + job.files.length + " 个文件"));
+  const items = element("ul");
+  for (const file of job.files) {
+    const item = element("li", "", file.name);
+    if (file.error) item.append(element("p", "failure", file.error));
+    items.append(item);
+  }
+  fileList.append(items);
+  fileList.addEventListener("toggle", () => {
+    if (fileList.open) state.expanded.add(job.id);
+    else state.expanded.delete(job.id);
+  });
+  card.append(fileList);
+  if (job.state === "saved" || job.state === "download_failed") {
+    const form = document.createElement("form");
+    const label = element("label", "", "NAS 目标子目录");
+    const input = document.createElement("input");
+    input.value = state.drafts.get(job.id) ?? job.destination ?? job.suggested_destination ?? "";
+    input.placeholder = "留空则保存到影视根目录";
+    input.maxLength = 480;
+    input.readOnly = job.state === "download_failed";
+    input.addEventListener("input", () => state.drafts.set(job.id, input.value));
+    label.append(input);
+    const submit = element("button", "primary", job.state === "download_failed" ? "重试未完成文件" : "下载到 NAS");
+    submit.type = "submit";
+    const error = element("p", "note failure");
+    form.append(label, element("p", "quiet", state.root), submit, error);
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      submit.disabled = true;
+      error.textContent = "";
+      try {
+        await api("/api/jobs/" + job.id + "/download", { destination: input.value.trim() });
+        await refreshJobs(true);
+      } catch (problem) {
+        error.textContent = problem.message;
+      } finally {
+        submit.disabled = false;
+      }
+    });
+    card.append(form);
+  }
+  if (job.state === "transfer_pending" && job.can_recheck) {
+    const retry = button("重新检查转存", "secondary", async () => {
+      retry.disabled = true;
+      try {
+        await api("/api/jobs/" + job.id + "/recheck", {});
+        await refreshJobs(true);
+      } catch (error) {
+        message("jobs-message", error.message, true);
+      } finally {
+        retry.disabled = false;
+      }
+    });
+    card.append(retry);
+  }
+  return card;
+}
+
+async function refreshJobs(fresh = false) {
+  try {
+    const data = await api("/api/jobs");
+    if (fresh) state.jobSignature = "";
+    updateJobs(data.jobs, data.root);
+  } catch (error) {
+    message("jobs-message", error.message, true);
+  }
+}
+
+async function monitorJobs() {
+  await refreshJobs();
+  const active = state.jobs.some((job) => ["transferring", "transfer_pending", "download_queued", "downloading", "verifying"].includes(job.state) && !job.can_recheck);
+  window.setTimeout(monitorJobs, document.hidden ? 8000 : active ? 1400 : 4200);
+}
+
+function setAccount(connected) {
+  $("account").classList.toggle("connected", Boolean(connected));
+  $("account-text").textContent = connected ? "百度网盘已连接" : "连接百度网盘";
+}
+
+async function refreshAccount() {
+  try {
+    const account = await api("/api/account");
+    setAccount(account.connected);
+    $("authorize").hidden = account.connected;
+    message("account-message", account.connected ? "当前授权可用于转存和下载。" : "尚未连接。");
+  } catch (error) {
+    message("account-message", error.message, true);
+  }
+}
+
+async function authorize(confirmed) {
+  const submit = confirmed ? $("authorize") : $("authorize-finish");
+  submit.disabled = true;
+  message("account-message", "正在检查授权…");
+  try {
+    const result = await api("/api/account", { confirmed });
+    setAccount(result.connected);
+    if (result.connected) {
+      $("authorize").hidden = true;
+      $("authorize-link").hidden = true;
+      $("authorize-finish").hidden = true;
+      message("account-message", "已连接，可以在本页操作。");
+    } else if (result.authorization_url) {
+      $("authorize").hidden = true;
+      $("authorize-link").href = result.authorization_url;
+      $("authorize-link").hidden = false;
+      $("authorize-finish").hidden = false;
+      message("account-message", "在百度授权页确认后，回到这里检查授权。");
+    } else {
+      $("authorize").hidden = false;
+      message("account-message", "等待授权。若入口已失效，可以重新获取。");
+    }
+  } catch (error) {
+    message("account-message", error.message, true);
+  } finally {
+    submit.disabled = false;
+  }
+}
+
+$("search-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const submit = event.submitter || $("search-form").querySelector("button");
+  submit.disabled = true;
+  state.filters = filterValues();
+  state.candidates = [];
+  closeBrowser();
+  message("search-message", "正在爱盼搜索百度网盘资源…");
+  try {
+    state.candidates = (await api("/api/search", state.filters)).candidates;
+    showCandidates();
+    message("search-message", state.candidates.length ? "" : "没有找到百度网盘结果。可换个节目名或季数再试。");
+  } catch (error) {
+    message("search-message", error.message, true);
+  } finally {
+    submit.disabled = false;
+  }
+});
+
+$("example").addEventListener("click", () => {
+  $("title").value = "现在就出发";
+  $("season").value = "4";
+  $("episode").value = "7";
+  $("title").focus();
+});
+
+$("paste-toggle").addEventListener("click", () => {
+  const form = $("paste-form");
+  form.hidden = !form.hidden;
+  $("paste-toggle").setAttribute("aria-expanded", String(!form.hidden));
+  if (!form.hidden) $("share").focus();
+});
+
+$("paste-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const submit = event.submitter;
+  submit.disabled = true;
+  try {
+    state.filters = filterValues();
+    const candidate = await api("/api/candidates", {
+      ...state.filters, url: $("share").value, password: $("share-password").value,
+    });
+    closeBrowser();
+    state.candidates = [candidate, ...state.candidates.filter((item) => item.id !== candidate.id)];
+    $("paste-form").reset();
+    $("paste-form").hidden = true;
+    $("paste-toggle").setAttribute("aria-expanded", "false");
+    message("search-message", "");
+    await openCandidate(candidate);
+  } catch (error) {
+    message("search-message", error.message, true);
+  } finally {
+    submit.disabled = false;
+  }
+});
+
+$("close-browser").addEventListener("click", closeBrowser);
+$("scan").addEventListener("click", () => loadFiles({ scan: true }));
+$("code-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  loadFiles({ password: $("browse-password").value });
+});
+
+$("transfer").addEventListener("click", async () => {
+  const current = state.current;
+  if (!current || current.sending || !current.selected.size) return;
+  current.sending = true;
+  showSelection();
+  try {
+    await api("/api/jobs", {
+      ...state.filters, candidate: current.candidate.id, files: Array.from(current.selected.keys()),
+    });
+    message("files-message", "已添加到任务进度。", false);
+    await refreshJobs(true);
+    $("tasks").scrollIntoView({ block: "start" });
+  } catch (error) {
+    message("files-message", error.message, true);
+  } finally {
+    current.sending = false;
+    showSelection();
+  }
+});
+
+$("account").addEventListener("click", () => {
+  $("account-dialog").showModal();
+  refreshAccount();
+});
+$("authorize").addEventListener("click", () => authorize(true));
+$("authorize-finish").addEventListener("click", () => authorize(false));
+document.addEventListener("visibilitychange", () => { if (!document.hidden) refreshJobs(); });
+refreshAccount();
+monitorJobs();
