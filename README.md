@@ -16,13 +16,25 @@
 
 容器以 UID 1000 运行。请给该用户影视目录的写入权限。下载的临时文件和最终文件都在这个挂载内，使用支持硬链接的本地文件系统，例如 Btrfs 或 ext4。
 
-在项目目录启动容器。
+### 使用预构建镜像
+
+Docker 镜像源出现 401 或连接超时时，可以直接导入镜像。用 uname -m 查看飞牛架构，在 [v1.0.0 发布页](https://github.com/Azurefly/feiniu-tv-baidu-download/releases/tag/v1.0.0) 下载对应的 tar.gz。x86_64 选 amd64，aarch64 选 arm64。把压缩包和已填写的 .env 放在项目目录。
 
 ```bash
-docker compose up -d --build
+arch=amd64  # ARM 飞牛改成 arm64
+sudo docker load -i "feiniu-tv-baidu-download-linux-$arch.tar.gz"
+image=$(sudo docker compose --env-file .env config --images)
+sudo docker tag "feiniu-tv-baidu-download:1.0.0-$arch" "$image"
+sudo docker compose --env-file .env up -d --no-build --pull never
 ```
 
-也可以用飞牛 Docker 的 Compose 项目功能从这个目录启动。打开 http://飞牛局域网IP:8088，用 admin 和页面密码登录。页面只绑定配置的局域网 IP。
+此方式无需在飞牛上拉取基础镜像或构建。首次启动时，容器从百度官方 CDN 安装经过校验的 bdpan CLI，并写入持久卷。爱盼搜索和百度网盘操作需要网络。
+
+### 从源码构建
+
+可访问 Docker 镜像源时，在项目目录用 sudo docker compose --env-file .env up -d --build 启动，也可用飞牛 Docker 的 Compose 项目功能启动。
+
+启动后打开 http://飞牛局域网IP:8088，用 admin 和页面密码登录。页面只绑定配置的局域网 IP。
 
 首次点击「连接百度网盘」，用飞牛上已经登录的**同一个百度账号**确认官方授权。授权页会在单独的浏览器标签中打开。回到本页点击「我已完成授权」。官方 bdpan 的授权与飞牛百度网盘套件的会话独立，之后的搜索、浏览分享目录、转存、下载、重试和状态查看都在本页完成。
 
