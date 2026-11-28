@@ -16,6 +16,7 @@ from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
 
 from catalog import ServiceError, entries, parse_file, safe_name
+from fnos import PROVIDER, DownloadStopped
 
 ERRORS = {
     13003: "分享需要提取码，或提取码不正确。",
@@ -131,6 +132,9 @@ class Baidu:
         raise ServiceError("无法开启百度授权。请确认工具版本和网络连接。")
 
 
+DOWNLOAD_ACTIVE = {"download_queued", "downloading", "download_stopping", "verifying"}
+
+
 def relative_directory(value):
     if not isinstance(value, str) or len(value) > 480:
         raise ServiceError("NAS 子目录无效。", 400)
@@ -155,15 +159,17 @@ def inside(root, path):
 
 
 class Jobs:
-    def __init__(self, data, media, display_root, baidu):
+    def __init__(self, data, media, display_root, baidu, fnos):
         self.database = data / "jobs.sqlite3"
         self.media = media.resolve()
         self.display_root = display_root.rstrip("/")
         self.baidu = baidu
+        self.fnos = fnos
         self.lock = threading.RLock()
         self.transfer_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="transfer")
         self.download_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="download")
         self.active = set()
+        self.download_controls = {}
         self.stop = threading.Event()
         self.monitor = None
         with self.db() as db:
@@ -204,11 +210,13 @@ class Jobs:
             if job["state"] == "transferring":
                 job.update(state="transfer_pending", message="服务已重启，正在核对网盘里的文件。", check_until=time.time() + 120)
                 self.put(job)
-            if job["state"] in {"download_queued", "downloading", "verifying"}:
+            if job["state"] in DOWNLOAD_ACTIVE:
                 for item in job["files"]:
                     if item["state"] != "done":
-                        item.update(state="failed", error="服务重启，可重试此文件。", received=0)
-                job.update(state="download_failed", message="下载已中断，可以重试未完成文件。")
+                        item.update(state="failed", error="服务重启，可重试此文件。")
+                        if not item.get("native", {}).get("submitted"):
+                            item["received"] = 0
+                job.update(state="download_failed", message="服务已重启，可以继续检查或重试未完成文件。")
                 self.put(job)
 
     def start_monitor(self):
@@ -328,55 +336,121 @@ class Jobs:
     def download(self, key, destination):
         with self.lock:
             job = self.get(key)
-            if job["state"] in {"download_queued", "downloading", "verifying", "done"}:
+            if job["state"] in DOWNLOAD_ACTIVE or job["state"] == "done":
                 return job
-            if job["state"] not in {"saved", "download_failed"}:
+            if job["state"] not in {"saved", "download_failed", "download_stopped"}:
                 raise ServiceError("请等百度网盘确认转存完成。", 409)
             destination = relative_directory(destination)
-            if job["state"] == "download_failed" and job["destination"] != destination:
+            if job["state"] != "saved" and job["destination"] != destination:
                 raise ServiceError("重试会保留这批文件原来的 NAS 目录。", 409)
             inside(self.media, self.media / destination)
+            if not job.get("provider"):
+                job["provider"] = PROVIDER if self.fnos.enabled else "bdpan"
+            if job["provider"] == PROVIDER and not self.fnos.enabled:
+                raise ServiceError("请恢复飞牛原生下载配置后再继续这批任务。", 409)
             job.update(destination=destination, state="download_queued", message="下载任务排队中。")
             for item in job["files"]:
                 if item["state"] != "done":
-                    item.update(state="waiting", received=0, error="")
+                    item.update(state="waiting", error="")
+                    if not item.get("native", {}).get("submitted"):
+                        item["received"] = 0
+            control = threading.Event()
+            self.download_controls[key] = control
             self.put(job)
-            self.schedule(key, self.download_pool, self.download_files)
+            self.schedule(key, self.download_pool, self.download_files, control)
             return job
 
-    def download_files(self, key):
+    def stop_download(self, key):
+        with self.lock:
+            job = self.get(key)
+            control = self.download_controls.get(key)
+            if job["state"] == "download_stopped":
+                return job
+            if job["state"] not in DOWNLOAD_ACTIVE or control is None:
+                raise ServiceError("当前任务没有可以停止的下载。", 409)
+            control.set()
+            job.update(state="download_stopping", message="正在停止下载。")
+            self.put(job)
+            return job
+
+    def delete(self, key):
+        with self.lock:
+            job = self.get(key)
+            if job["state"] in DOWNLOAD_ACTIVE or job["state"] in {"transferring", "transfer_pending"}:
+                raise ServiceError("请等待任务结束，或先停止下载。", 409)
+            if job.get("provider") == PROVIDER:
+                for item in job["files"]:
+                    self.fnos.cancel(item)
+                    self.put(job)
+                staged = inside(self.media, self.media / ".nas-media-staging" / key)
+                shutil.rmtree(staged, ignore_errors=True)
+            with self.db() as db:
+                db.execute("DELETE FROM jobs WHERE id = ?", (key,))
+
+    def download_files(self, key, control):
         job = self.get(key)
+
+        def publish():
+            with self.lock:
+                if control.is_set():
+                    self.put({**job, "state": "download_stopping", "message": "正在停止下载。"})
+                else:
+                    self.put(job)
+
+        def finish(state, message):
+            with self.lock:
+                job.update(state=state, message=message)
+                self.put(job)
+                self.download_controls.pop(key, None)
+
+        if control.is_set():
+            finish("download_stopped", "下载已停止，可以继续未完成文件。")
+            return
         try:
             directory = inside(self.media, self.media / job["destination"])
             directory.mkdir(parents=True, exist_ok=True)
         except (OSError, ServiceError):
-            job.update(state="download_failed", message="无法写入 NAS 目录，请检查目录权限和挂载。")
-            self.put(job)
+            finish("download_failed", "无法写入 NAS 目录，请检查目录权限和挂载。")
             return
-        job.update(state="downloading", message="正在从百度网盘下载到 NAS。")
-        self.put(job)
+        native = job.get("provider") == PROVIDER
+        job.update(state="downloading", message="飞牛百度网盘正在下载。" if native else "正在从百度网盘下载到 NAS。")
+        publish()
         for index, item in enumerate(job["files"]):
+            if control.is_set():
+                break
             target = directory / item["name"]
             if item["state"] == "done" and regular_size(target) == item["size"]:
                 continue
-            staged = self.media / ".nas-media-staging" / key / str(index) / item["name"]
+            stage_root = self.media / ".nas-media-staging" / key
+            stage_name = item.get("stage", str(index)) if native else str(index)
+            staged = stage_root / stage_name / item["name"]
             try:
+                completed_native = native and item.get("native", {}).get("completed") and regular_size(staged) == item["size"]
+                if native and (not item.get("stage") or item.get("native", {}).get("terminal") and not completed_native):
+                    if item.get("stage"):
+                        shutil.rmtree(inside(self.media, staged.parent), ignore_errors=True)
+                    item["stage"] = f"{index}-{uuid.uuid4().hex[:8]}"
+                    item.pop("native", None)
+                    staged = stage_root / item["stage"] / item["name"]
                 inside(self.media, target)
                 inside(self.media, staged)
                 staged.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
                 if target.exists() or target.is_symlink():
                     if staged.exists() and target.samefile(staged) and regular_size(target) == item["size"]:
                         item.update(state="done", received=item["size"], error="")
-                        self.put(job)
+                        publish()
                         staged.unlink(missing_ok=True)
                         continue
                     raise ServiceError("目标目录里已有同名文件。")
-                shutil.rmtree(staged.parent)
-                staged.parent.mkdir(mode=0o700)
+                if not native or not item.get("native", {}).get("submitted"):
+                    shutil.rmtree(staged.parent)
+                    staged.parent.mkdir(mode=0o775 if native else 0o700)
                 item.update(state="downloading", received=0, error="")
-                self.put(job)
+                publish()
 
                 def progress():
+                    if control.is_set():
+                        raise DownloadStopped()
                     received = sum(
                         regular_size(Path(directory) / name) or 0
                         for directory, _, names in os.walk(staged.parent)
@@ -385,39 +459,51 @@ class Jobs:
                     received = min(received, item["size"])
                     if received != item["received"]:
                         item["received"] = received
-                        self.put(job)
+                        publish()
 
-                result = self.baidu.run("download", item["remote"], str(staged), timeout=86400, progress=progress)
-                if isinstance(result, dict) and result.get("status") == "submitted":
-                    raise ServiceError("下载工具尚未确认本地文件。")
+                if native and not completed_native:
+                    if not re.match(r"^/vol[0-9]+/", self.display_root):
+                        raise ServiceError("飞牛原生下载需要 /vol 开头的 NAS 实际目录。", 400)
+                    host_dir = str(PurePosixPath(self.display_root) / staged.parent.relative_to(self.media).as_posix())
+                    self.fnos.download(item, host_dir, control, publish)
+                elif not native:
+                    result = self.baidu.run("download", item["remote"], str(staged), timeout=86400, progress=progress)
+                    if isinstance(result, dict) and result.get("status") == "submitted":
+                        raise ServiceError("下载工具尚未确认本地文件。")
                 if regular_size(staged) != item["size"]:
                     raise ServiceError("下载后的文件大小与网盘记录不符。")
                 os.link(staged, target)
                 item.update(state="done", received=item["size"], error="")
-                self.put(job)
+                publish()
                 staged.unlink(missing_ok=True)
+            except DownloadStopped:
+                item.update(state="waiting", received=item["received"] if native else 0, error="")
+                break
             except (ServiceError, OSError) as error:
                 message = str(error) if isinstance(error, ServiceError) else "写入失败。请检查存储空间、同名文件和 NAS 目录权限。"
                 item.update(state="failed", error=message, received=0)
-                self.put(job)
+                publish()
             finally:
                 try:
-                    if staged.parent.resolve().is_relative_to(self.media):
+                    pending_native = native and item.get("native", {}).get("submitted") and not item["native"].get("terminal")
+                    if not pending_native and staged.parent.resolve().is_relative_to(self.media):
                         shutil.rmtree(staged.parent, ignore_errors=True)
                         staged.parent.parent.rmdir()
                 except OSError:
                     pass
+        if control.is_set() and any(item["state"] != "done" for item in job["files"]):
+            finish("download_stopped", "下载已停止，可以继续未完成文件。")
+            return
         job.update(state="verifying", message="正在校验 NAS 上的实际文件。")
-        self.put(job)
+        publish()
         for item in job["files"]:
             if item["state"] == "done" and regular_size(directory / item["name"]) != item["size"]:
                 item.update(state="failed", received=0, error="NAS 目录里的文件缺失或大小不符。")
         complete = all(item["state"] == "done" for item in job["files"])
-        job.update(
-            state="done" if complete else "download_failed",
-            message="所选文件已全部写入 NAS。" if complete else "有文件未完成，可以重试未完成文件。",
+        finish(
+            "done" if complete else "download_failed",
+            "所选文件已全部写入 NAS。" if complete else "有文件未完成，可以重试未完成文件。",
         )
-        self.put(job)
 
     def public(self, job):
         state = job["state"]
@@ -427,6 +513,7 @@ class Jobs:
             "state": state, "message": job["message"],
             "destination": destination, "cloud": job["cloud"],
             "suggested_destination": job.get("suggested_destination", ""),
+            "provider": job.get("provider"),
             "files": [{key: file.get(key) for key in ("name", "state", "size", "received", "error")} for file in job["files"]],
         }
         if destination is not None:

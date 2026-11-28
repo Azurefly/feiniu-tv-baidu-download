@@ -86,7 +86,11 @@ input:focus { background: white; }
 .paste-form { margin-top: 15px; padding-top: 16px; border-top: 1px solid var(--line); display: grid; grid-template-columns: 1fr 108px auto; gap: 12px; align-items: end; }
 .paste-form button { min-height: 44px; }
 
-.columns { display: grid; grid-template-columns: minmax(0, 1.65fr) minmax(0, 1fr); gap: 19px; align-items: start; margin-top: 19px; }
+.tabs { display: inline-flex; gap: 4px; padding: 4px; margin-bottom: 18px; background: #e9e9ef; border-radius: 12px; }
+.tabs button { color: var(--muted); background: transparent; border: 0; padding: 7px 16px; min-width: 94px; border-radius: 9px; font-weight: 630; }
+.tabs button[aria-selected=true] { color: var(--ink); background: var(--white); box-shadow: 0 1px 4px #18182620; }
+.tabs button span { display: inline-block; margin-left: 6px; color: var(--blue); font-size: .76rem; }
+.results-card { margin-top: 19px; }
 .card { padding: 22px; min-height: 176px; min-width: 0; }
 .section-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin-bottom: 10px; }
 .quiet, .note { color: var(--muted); font-size: .875rem; overflow-wrap: anywhere; }
@@ -98,9 +102,15 @@ input:focus { background: white; }
 .result-row strong { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; font-size: .94rem; overflow-wrap: anywhere; }
 .result-row .quiet { margin-top: 3px; }
 .result-row .active { background: #e3efff; }
-.file-browser { border-top: 1px solid var(--line); padding-top: 17px; margin-top: 13px; }
+dialog.file-browser[open] { display: grid; grid-template-rows: auto minmax(0, 1fr) auto; padding: 0; width: min(760px, calc(100% - 28px)); max-width: none; max-height: min(82vh, 740px); overflow: hidden; }
+.file-browser .browser-header { padding: 18px 20px 12px; border-bottom: 1px solid var(--line); }
+.file-browser .browser-content { padding: 0 20px 15px; overflow-y: auto; overscroll-behavior: contain; }
+.file-browser .selection { margin: 0; border-radius: 0; padding: 12px 20px; border-top: 1px solid var(--line); }
+.file-browser .note { margin-top: 0; }
+.directory-position { min-width: 0; }
+#parent-folder { margin-bottom: 5px; }
 .browser-header, .file-toolbar { display: flex; justify-content: space-between; align-items: start; gap: 12px; }
-.browser-header h3 { font-size: 1.13rem; }
+.browser-header h2 { font-size: 1.13rem; }
 .browser-header .quiet { margin-top: 4px; }
 .file-toolbar { align-items: center; margin: 12px 0; }
 .crumbs { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; min-width: 0; }
@@ -138,6 +148,9 @@ progress::-moz-progress-bar { background: #0875ed; border-radius: 20px; }
 .job form { display: grid; gap: 7px; margin-top: 10px; }
 .job form button, .job > button { justify-self: start; }
 .job > button { margin-top: 8px; }
+.job-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.danger { color: var(--red); background: #fff0f0; border: 0; padding: 7px 12px; min-height: 38px; border-radius: 9px; font-size: .875rem; font-weight: 620; }
+.danger:hover:not(:disabled) { background: #ffe3e3; }
 .job details { margin-top: 8px; font-size: .875rem; }
 .job details summary { cursor: pointer; color: var(--blue); }
 .job ul { list-style: none; padding: 0; margin: 5px 0 0; }
@@ -148,9 +161,11 @@ dialog { border: 1px solid var(--line); border-radius: var(--radius); box-shadow
 dialog::backdrop { background: rgb(26 26 36 / .28); backdrop-filter: blur(3px); }
 .dialog-head { display: flex; justify-content: space-between; align-items: baseline; gap: 13px; }
 dialog p { margin-top: 12px; color: var(--muted); }
+.fnos-account { margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--line); }
+.fnos-code-form { margin-top: 14px; }
+.fnos-code-form button { margin-top: 9px; }
 .dialog-actions { display: flex; flex-wrap: wrap; gap: 9px; margin-top: 15px; }
 @media (max-width: 890px) {
-  .columns { grid-template-columns: minmax(0, 1fr); }
   .jobs-card { min-height: 110px; }
 }
 @media (max-width: 590px) {
@@ -167,6 +182,8 @@ dialog p { margin-top: 12px; color: var(--muted); }
   .file-entry { gap: 6px; padding: 8px; }
   .file-entry .size { font-size: .73rem; }
   .selection { padding: 8px; }
+  .file-browser .browser-header, .file-browser .selection { padding: 12px; }
+  .file-browser .browser-content { padding: 0 12px 12px; }
 }
 @media (prefers-reduced-motion: reduce) {
   :root { scroll-behavior: auto; }

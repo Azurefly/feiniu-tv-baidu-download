@@ -8,6 +8,7 @@ const state = {
 const labels = {
   transferring: "转存中", transfer_pending: "等待网盘确认", transfer_failed: "转存失败",
   saved: "已转存 · 待下载", download_queued: "下载排队", downloading: "下载中",
+  download_stopping: "正在停止", download_stopped: "已停止",
   verifying: "校验文件", done: "已完成", download_failed: "下载未完成",
 };
 
@@ -71,42 +72,51 @@ function showCandidates() {
       element("strong", "", candidate.title),
       element("p", "quiet", candidate.source === "manual" ? "手动添加 · 百度网盘" : "爱盼 · 百度网盘"),
     );
-    const selected = state.current?.candidate.id === candidate.id;
-    const open = button(selected ? "查看中" : "查看文件", "secondary" + (selected ? " active" : ""), () => openCandidate(candidate));
+    const open = button("查看文件", "secondary", () => openCandidate(candidate));
     row.append(details, open);
     container.append(row);
   }
 }
 
-function closeBrowser() {
+function selectTab(tab) {
+  const selected = tab === "tasks" ? "tasks" : "search";
+  for (const name of ["search", "tasks"]) {
+    $(name).hidden = name !== selected;
+    $("tab-" + name).setAttribute("aria-selected", String(name === selected));
+    $("tab-" + name).tabIndex = name === selected ? 0 : -1;
+  }
+}
+
+function setTab(tab) {
+  if (window.location.hash !== "#" + tab) window.history.replaceState(null, "", "#" + tab);
+  selectTab(tab);
+}
+
+function resetBrowser() {
   state.current = null;
   state.sequence += 1;
-  $("browser").hidden = true;
-  showCandidates();
+}
+
+function closeBrowser() {
+  resetBrowser();
+  if ($("browser").open) $("browser").close();
 }
 
 async function openCandidate(candidate) {
-  if (state.current?.candidate.id === candidate.id) {
-    $("browser").scrollIntoView({ block: "start" });
-    return;
-  }
-  state.current = {
-    candidate, folders: [], selected: new Map(), decisions: new Map(), pages: new Map(), confirmed: new Map(),
-  };
-  $("browser").hidden = false;
+  state.current = { candidate, folders: [], selected: new Map(), decisions: new Map(), confirmed: new Map() };
   $("browser-title").textContent = candidate.title;
   $("browse-password").value = "";
   $("code-form").hidden = true;
   $("files").replaceChildren();
   $("pagination").hidden = true;
   showSelection();
-  showCandidates();
-  $("browser").scrollIntoView({ block: "start" });
+  if (!$("browser").open) $("browser").showModal();
   await loadFiles();
 }
 
 function showBreadcrumbs(current) {
   const crumbs = $("breadcrumbs");
+  $("parent-folder").hidden = current.folders.length === 0;
   crumbs.replaceChildren(button("分享目录", "link-button", () => navigate([])));
   current.folders.forEach((folder, index) => {
     crumbs.append(element("span", "", "/"));
@@ -137,7 +147,6 @@ async function loadFiles({ page = 1, scan = false, password } = {}) {
       ...state.filters, folder_id: folder?.id ?? null, page, scan, ...(password ? { password } : {}),
     });
     if (token !== state.sequence) return;
-    current.pages.set(folder?.id ?? "", page);
     for (const file of result.files) {
       if (file.edition) current.confirmed.set(file.id, file);
     }
@@ -227,6 +236,8 @@ function updateJobs(jobs, root) {
   state.jobs = jobs;
   state.root = root || state.root;
   $("job-count").textContent = jobs.length ? jobs.length + " 个任务" : "";
+  $("tab-task-count").hidden = jobs.length === 0;
+  $("tab-task-count").textContent = String(jobs.length);
   message("jobs-message", jobs.length ? "" : "暂无任务。勾选文件并转存后，任务会出现在这里。");
   const signature = JSON.stringify(jobs);
   if (signature === state.jobSignature || $("jobs").contains(document.activeElement) && document.activeElement.tagName === "INPUT") return;
@@ -240,6 +251,7 @@ function renderJob(job) {
   const failed = job.state.endsWith("_failed");
   head.append(element("h3", "", job.title), element("span", "badge" + (failed ? " failed" : job.state === "done" ? " done" : ""), labels[job.state] || job.state));
   card.append(head, element("p", "note", job.message));
+  if (job.provider === "fnos") card.append(element("p", "quiet", "下载工具 · 飞牛百度网盘"));
   if (job.destination !== null) {
     const total = job.files.reduce((sum, file) => sum + file.size, 0);
     const received = job.files.reduce((sum, file) => sum + (file.received || 0), 0);
@@ -268,17 +280,17 @@ function renderJob(job) {
     else state.expanded.delete(job.id);
   });
   card.append(fileList);
-  if (job.state === "saved" || job.state === "download_failed") {
+  if (["saved", "download_failed", "download_stopped"].includes(job.state)) {
     const form = document.createElement("form");
     const label = element("label", "", "NAS 目标子目录");
     const input = document.createElement("input");
     input.value = state.drafts.get(job.id) ?? job.destination ?? job.suggested_destination ?? "";
     input.placeholder = "留空则保存到影视根目录";
     input.maxLength = 480;
-    input.readOnly = job.state === "download_failed";
+    input.readOnly = job.state !== "saved";
     input.addEventListener("input", () => state.drafts.set(job.id, input.value));
     label.append(input);
-    const submit = element("button", "primary", job.state === "download_failed" ? "重试未完成文件" : "下载到 NAS");
+    const submit = element("button", "primary", job.state === "download_failed" ? "重试未完成文件" : job.state === "download_stopped" ? "继续" : "下载到 NAS");
     submit.type = "submit";
     const error = element("p", "note failure");
     form.append(label, element("p", "quiet", state.root), submit, error);
@@ -311,7 +323,31 @@ function renderJob(job) {
     });
     card.append(retry);
   }
+  const actions = element("div", "job-actions");
+  if (["download_queued", "downloading"].includes(job.state)) {
+    actions.append(jobAction(job, "停止", "stop"));
+  }
+  if (["saved", "transfer_failed", "download_stopped", "download_failed", "done"].includes(job.state)) {
+    actions.append(jobAction(job, "删除", "delete", "danger"));
+  }
+  if (actions.childElementCount) card.append(actions);
   return card;
+}
+
+function jobAction(job, label, action, className = "secondary") {
+  const control = button(label, className, async () => {
+    if (action === "delete" && !window.confirm("删除这条任务记录？已保存的文件会保留。")) return;
+    control.disabled = true;
+    try {
+      await api("/api/jobs/" + job.id + "/" + action, {});
+      await refreshJobs(true);
+    } catch (error) {
+      message("jobs-message", error.message, true);
+    } finally {
+      control.disabled = false;
+    }
+  });
+  return control;
 }
 
 async function refreshJobs(fresh = false) {
@@ -326,7 +362,7 @@ async function refreshJobs(fresh = false) {
 
 async function monitorJobs() {
   await refreshJobs();
-  const active = state.jobs.some((job) => ["transferring", "transfer_pending", "download_queued", "downloading", "verifying"].includes(job.state) && !job.can_recheck);
+  const active = state.jobs.some((job) => ["transferring", "transfer_pending", "download_queued", "downloading", "download_stopping", "verifying"].includes(job.state) && !job.can_recheck);
   window.setTimeout(monitorJobs, document.hidden ? 8000 : active ? 1400 : 4200);
 }
 
@@ -371,6 +407,59 @@ async function authorize(confirmed) {
   } catch (error) {
     message("account-message", error.message, true);
   } finally {
+    submit.disabled = false;
+  }
+}
+
+function showFnOSStatus(status) {
+  $("fnos-account").hidden = !status.enabled;
+  $("fnos-authorize").hidden = status.authorized;
+  if (status.authorized) {
+    $("fnos-link").hidden = true;
+    $("fnos-link").removeAttribute("href");
+    $("fnos-code-form").reset();
+    $("fnos-code-form").hidden = true;
+    message("fnos-message", status.device_vip ? "已连接 · 飞牛设备会员权益有效" : "已连接 · 飞牛百度网盘");
+  } else {
+    message("fnos-message", status.message || "请在授权页允许百度网盘权限，并保持飞牛应用登录。");
+  }
+}
+
+async function refreshFnOS() {
+  try {
+    showFnOSStatus(await api("/api/fnos"));
+  } catch (error) {
+    if (!$("fnos-account").hidden) message("fnos-message", error.message, true);
+  }
+}
+
+async function beginFnOSAuthorization() {
+  const control = $("fnos-authorize");
+  control.disabled = true;
+  try {
+    const result = await api("/api/fnos/authorize", {});
+    $("fnos-link").href = result.authorization_url;
+    $("fnos-link").hidden = false;
+    $("fnos-code-form").hidden = false;
+    $("fnos-code-form").reset();
+    message("fnos-message", "打开飞牛授权页，允许百度网盘权限，再将一次性授权码填入下方。");
+  } catch (error) {
+    message("fnos-message", error.message, true);
+  } finally {
+    control.disabled = false;
+  }
+}
+
+async function finishFnOSAuthorization(event) {
+  event.preventDefault();
+  const submit = event.submitter || $("fnos-code-form").querySelector("button");
+  submit.disabled = true;
+  try {
+    showFnOSStatus(await api("/api/fnos/complete", { code: $("fnos-code").value.trim() }));
+  } catch (error) {
+    message("fnos-message", error.message, true);
+  } finally {
+    $("fnos-code").value = "";
     submit.disabled = false;
   }
 }
@@ -432,6 +521,25 @@ $("paste-form").addEventListener("submit", async (event) => {
 });
 
 $("close-browser").addEventListener("click", closeBrowser);
+$("browser").addEventListener("close", () => {
+  if (!$("browser").open) resetBrowser();
+});
+$("parent-folder").addEventListener("click", () => {
+  if (state.current) navigate(state.current.folders.slice(0, -1));
+});
+for (const tab of ["search", "tasks"]) {
+  const control = $("tab-" + tab);
+  control.addEventListener("click", () => setTab(tab));
+  control.addEventListener("keydown", (event) => {
+    if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+    event.preventDefault();
+    const next = event.key === "Home" ? "search" : event.key === "End" ? "tasks" : tab === "search" ? "tasks" : "search";
+    setTab(next);
+    $("tab-" + next).focus();
+  });
+}
+window.addEventListener("hashchange", () => selectTab(window.location.hash.slice(1)));
+selectTab(window.location.hash.slice(1));
 $("scan").addEventListener("click", () => loadFiles({ scan: true }));
 $("code-form").addEventListener("submit", (event) => {
   event.preventDefault();
@@ -447,9 +555,10 @@ $("transfer").addEventListener("click", async () => {
     await api("/api/jobs", {
       ...state.filters, candidate: current.candidate.id, files: Array.from(current.selected.keys()),
     });
-    message("files-message", "已添加到任务进度。", false);
+    closeBrowser();
+    setTab("tasks");
+    $("tab-tasks").focus();
     await refreshJobs(true);
-    $("tasks").scrollIntoView({ block: "start" });
   } catch (error) {
     message("files-message", error.message, true);
   } finally {
@@ -461,7 +570,11 @@ $("transfer").addEventListener("click", async () => {
 $("account").addEventListener("click", () => {
   $("account-dialog").showModal();
   refreshAccount();
+  refreshFnOS();
 });
+$("fnos-authorize").addEventListener("click", beginFnOSAuthorization);
+$("fnos-code-form").addEventListener("submit", finishFnOSAuthorization);
+$("account-dialog").addEventListener("close", () => { $("fnos-code").value = ""; });
 $("authorize").addEventListener("click", () => authorize(true));
 $("authorize-finish").addEventListener("click", () => authorize(false));
 document.addEventListener("visibilitychange", () => { if (!document.hidden) refreshJobs(); });

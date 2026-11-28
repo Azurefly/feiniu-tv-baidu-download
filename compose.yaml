@@ -6,6 +6,10 @@ services:
       - "${NAS_BIND_IP:?请填写飞牛局域网 IP}:${NAS_WEB_PORT:-8088}:8080"
     environment:
       AIPAN_HTTPS_PROXY: "${AIPAN_HTTPS_PROXY:-}"
+      FNOS_HOST: "${FNOS_HOST:-}"
+      FNOS_PORT: "${FNOS_PORT:-5667}"
+      FNOS_TLS_INSECURE: "${FNOS_TLS_INSECURE:-0}"
+      FNOS_KEYRING_PASSWORD: "${FNOS_KEYRING_PASSWORD:-}"
       NAS_WEB_PASSWORD: "${NAS_WEB_PASSWORD:?请设置页面访问密码}"
       NAS_DISPLAY_ROOT: "${NAS_MEDIA_DIR:?请填写飞牛绝对目录}"
     volumes:

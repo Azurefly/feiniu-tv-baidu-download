@@ -8,6 +8,7 @@ from flask import Flask, jsonify, request, send_from_directory
 from waitress import serve
 
 from catalog import AipanError, Catalog, ServiceError, clean_share, explicit_seasons, normalize, safe_name, source_search
+from fnos import FnOS
 from jobs import Baidu, Jobs
 
 STATIC = Path(__file__).parent / "static"
@@ -86,14 +87,15 @@ class Search:
         return result
 
 
-def create_app(*, data, media, display_root, password, baidu=None, monitor=True):
+def create_app(*, data, media, display_root, password, baidu=None, fnos=None, monitor=True):
     app = Flask(__name__, static_folder=None)
     app.config["MAX_CONTENT_LENGTH"] = 32 * 1024
     data.mkdir(parents=True, exist_ok=True)
     if not media.is_dir():
         raise RuntimeError("NAS_DOWNLOAD_ROOT 必须指向已有目录。")
     baidu = baidu or Baidu()
-    jobs = Jobs(data, media, display_root, baidu)
+    fnos = fnos or FnOS()
+    jobs = Jobs(data, media, display_root, baidu, fnos)
     catalog = Catalog(baidu)
     search = Search()
     if monitor:
@@ -149,6 +151,18 @@ def create_app(*, data, media, display_root, password, baidu=None, monitor=True)
     def authorize():
         return baidu.authorize(request_object().get("confirmed") is True)
 
+    @app.get("/api/fnos")
+    def fnos_status():
+        return fnos.status()
+
+    @app.post("/api/fnos/authorize")
+    def fnos_authorize():
+        return fnos.authorize()
+
+    @app.post("/api/fnos/complete")
+    def fnos_complete():
+        return fnos.finish_authorization(request_object().get("code"))
+
     @app.post("/api/search")
     def find():
         results = search.get(filters_from(request_object()))
@@ -199,6 +213,15 @@ def create_app(*, data, media, display_root, password, baidu=None, monitor=True)
     def download(key):
         job = jobs.download(key, request_object().get("destination"))
         return jobs.public(job), 202
+
+    @app.post("/api/jobs/<key>/stop")
+    def stop_download(key):
+        return jobs.public(jobs.stop_download(key)), 202
+
+    @app.post("/api/jobs/<key>/delete")
+    def delete_job(key):
+        jobs.delete(key)
+        return {"deleted": True}
 
     @app.post("/api/jobs/<key>/recheck")
     def recheck(key):

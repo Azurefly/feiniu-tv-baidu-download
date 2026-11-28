@@ -11,39 +11,39 @@
 <body>
   <header class="topbar">
     <div class="topbar-inner">
-      <a class="brand" href="#" aria-label="飞牛影视入库首页">
+      <a class="brand" href="#search" aria-label="飞牛影视入库首页">
         <span class="brand-icon" aria-hidden="true"></span>
         <span>飞牛影视入库</span>
       </a>
-      <nav aria-label="页面导航">
-        <a href="#search">资源搜索</a>
-        <a href="#tasks">任务进度</a>
-      </nav>
       <button id="account" class="account" type="button"><span class="status-dot"></span><span id="account-text">连接百度网盘</span></button>
     </div>
   </header>
   <main class="shell">
-    <section id="search" class="search-card">
-      <h1>搜索剧集</h1>
-      <p class="lead">从爱盼查找百度网盘资源，选择要保存的文件。</p>
-      <form id="search-form" class="search-form">
-        <label class="title-field">节目名称<input id="title" type="search" maxlength="100" required placeholder="例如 现在就出发" autocomplete="off"></label>
-        <label>季数<input id="season" type="number" min="1" max="999" inputmode="numeric" placeholder="不限"></label>
-        <label>期数 / 集数<input id="episode" type="number" min="1" max="999" inputmode="numeric" placeholder="不限"></label>
-        <button class="primary search-button" type="submit">搜索</button>
-      </form>
-      <div class="search-footer">
-        <button id="example" class="link-button" type="button">填入示例 · 现在就出发第 4 季第 7 期</button>
-        <button id="paste-toggle" class="link-button" type="button" aria-expanded="false" aria-controls="paste-form">粘贴百度分享</button>
-      </div>
-      <form id="paste-form" class="paste-form" hidden>
-        <label>分享链接<input id="share" type="url" placeholder="https://pan.baidu.com/s/…" required autocomplete="off"></label>
-        <label>提取码<input id="share-password" type="password" maxlength="4" placeholder="如有" autocomplete="off"></label>
-        <button type="submit" class="secondary">查看文件</button>
-      </form>
-    </section>
+    <div class="tabs" role="tablist" aria-label="页面">
+      <button id="tab-search" type="button" role="tab" aria-controls="search" aria-selected="true">搜索</button>
+      <button id="tab-tasks" type="button" role="tab" aria-controls="tasks" aria-selected="false" tabindex="-1">任务<span id="tab-task-count" hidden></span></button>
+    </div>
+    <div id="search" role="tabpanel" aria-labelledby="tab-search">
+      <section class="search-card">
+        <h1>搜索剧集</h1>
+        <p class="lead">从爱盼查找百度网盘资源，选择要保存的文件。</p>
+        <form id="search-form" class="search-form">
+          <label class="title-field">节目名称<input id="title" type="search" maxlength="100" required placeholder="例如 现在就出发" autocomplete="off"></label>
+          <label>季数<input id="season" type="number" min="1" max="999" inputmode="numeric" placeholder="不限"></label>
+          <label>期数 / 集数<input id="episode" type="number" min="1" max="999" inputmode="numeric" placeholder="不限"></label>
+          <button class="primary search-button" type="submit">搜索</button>
+        </form>
+        <div class="search-footer">
+          <button id="example" class="link-button" type="button">填入示例 · 现在就出发第 4 季第 7 期</button>
+          <button id="paste-toggle" class="link-button" type="button" aria-expanded="false" aria-controls="paste-form">粘贴百度分享</button>
+        </div>
+        <form id="paste-form" class="paste-form" hidden>
+          <label>分享链接<input id="share" type="url" placeholder="https://pan.baidu.com/s/…" required autocomplete="off"></label>
+          <label>提取码<input id="share-password" type="password" maxlength="4" placeholder="如有" autocomplete="off"></label>
+          <button type="submit" class="secondary">查看文件</button>
+        </form>
+      </section>
 
-    <div class="columns">
       <section class="card results-card" aria-labelledby="results-heading">
         <div class="section-heading">
           <h2 id="results-heading">搜索结果</h2>
@@ -51,51 +51,67 @@
         </div>
         <p id="search-message" class="note" role="status">输入节目名称，搜索百度网盘分享。</p>
         <div id="results"></div>
-        <section id="browser" class="file-browser" hidden aria-labelledby="browser-heading">
-          <div class="browser-header">
-            <div>
-              <h3 id="browser-heading">分享文件</h3>
-              <p id="browser-title" class="quiet"></p>
-            </div>
-            <button id="close-browser" class="link-button" type="button">收起文件</button>
-          </div>
-          <form id="code-form" class="code-form" hidden>
-            <label>提取码<input id="browse-password" type="password" maxlength="4" required autocomplete="off"></label>
-            <button class="secondary" type="submit">重新打开</button>
-          </form>
-          <div class="file-toolbar">
-            <div id="breadcrumbs" class="crumbs" aria-label="分享目录位置"></div>
-            <button id="scan" type="button" class="secondary">扫描子目录</button>
-          </div>
-          <p id="files-message" class="note" role="status"></p>
-          <div id="files"></div>
-          <div id="pagination" class="pagination" hidden></div>
-          <div class="selection">
-            <span id="selected-summary" aria-live="polite">请选择文件</span>
-            <button id="transfer" type="button" class="primary" disabled>转存所选</button>
-          </div>
-        </section>
-      </section>
-
-      <section id="tasks" class="card jobs-card" aria-labelledby="jobs-heading">
-        <div class="section-heading"><h2 id="jobs-heading">任务进度</h2><span id="job-count" class="quiet"></span></div>
-        <p id="jobs-message" class="note" role="status">暂无任务。勾选文件并转存后，任务会出现在这里。</p>
-        <div id="jobs"></div>
       </section>
     </div>
+    <section id="tasks" class="card jobs-card" role="tabpanel" aria-labelledby="tab-tasks" hidden>
+      <div class="section-heading"><h2 id="jobs-heading">任务进度</h2><span id="job-count" class="quiet"></span></div>
+      <p id="jobs-message" class="note" role="status">暂无任务。勾选文件并转存后，任务会出现在这里。</p>
+      <div id="jobs"></div>
+    </section>
   </main>
+  <dialog id="browser" class="file-browser" aria-labelledby="browser-heading">
+    <div class="browser-header">
+      <div>
+        <h2 id="browser-heading">分享文件</h2>
+        <p id="browser-title" class="quiet"></p>
+      </div>
+      <button id="close-browser" class="link-button" type="button" autofocus>关闭</button>
+    </div>
+    <div class="browser-content">
+      <form id="code-form" class="code-form" hidden>
+        <label>提取码<input id="browse-password" type="password" maxlength="4" required autocomplete="off"></label>
+        <button class="secondary" type="submit">重新打开</button>
+      </form>
+      <div class="file-toolbar">
+        <div class="directory-position">
+          <button id="parent-folder" type="button" class="link-button" hidden>返回上一级</button>
+          <div id="breadcrumbs" class="crumbs" aria-label="分享目录位置"></div>
+        </div>
+        <button id="scan" type="button" class="secondary">扫描子目录</button>
+      </div>
+      <p id="files-message" class="note" role="status"></p>
+      <div id="files"></div>
+      <div id="pagination" class="pagination" hidden></div>
+    </div>
+    <div class="selection">
+      <span id="selected-summary" aria-live="polite">请选择文件</span>
+      <button id="transfer" type="button" class="primary" disabled>转存所选</button>
+    </div>
+  </dialog>
   <dialog id="account-dialog" aria-labelledby="account-heading">
     <div class="dialog-head">
       <h2 id="account-heading">百度网盘授权</h2>
       <form method="dialog"><button class="link-button" type="submit">关闭</button></form>
     </div>
-    <p>使用飞牛上已有的百度网盘账号完成一次授权。之后可在本页查看文件、转存和下载。</p>
+    <p>使用飞牛上已有的百度网盘账号完成一次授权，以便在本页查看和转存分享。</p>
     <p id="account-message" role="status" class="note"></p>
     <div class="dialog-actions">
       <button id="authorize" type="button" class="primary">同意并获取授权入口</button>
       <a id="authorize-link" class="primary button" target="_blank" rel="noopener noreferrer" hidden>打开百度授权页</a>
       <button id="authorize-finish" type="button" class="secondary" hidden>我已完成授权</button>
     </div>
+    <section id="fnos-account" class="fnos-account" aria-labelledby="fnos-heading" hidden>
+      <h3 id="fnos-heading">飞牛原生下载</h3>
+      <p id="fnos-message" role="status" class="note"></p>
+      <div class="dialog-actions">
+        <button id="fnos-authorize" type="button" class="secondary">获取飞牛授权入口</button>
+        <a id="fnos-link" class="primary button" target="_blank" rel="noopener noreferrer" hidden>打开飞牛授权页</a>
+      </div>
+      <form id="fnos-code-form" class="fnos-code-form" hidden>
+        <label>一次性授权码<input id="fnos-code" type="password" maxlength="200" required autocomplete="off"></label>
+        <button class="secondary" type="submit">完成飞牛授权</button>
+      </form>
+    </section>
   </dialog>
 </body>
 </html>

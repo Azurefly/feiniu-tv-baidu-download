@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 from app import Search, create_app
 from catalog import AipanError, classify, source_search
+from fnos import FnOS
 
 
 class FakeBaidu:
@@ -51,7 +52,9 @@ class FakeBaidu:
             self.writes.append(target.name)
             target.write_bytes(b"x" * 16)
             progress()
-            self.block_after_partial.wait(3)
+            deadline = time.monotonic() + 3
+            while not self.block_after_partial.wait(0.025) and time.monotonic() < deadline:
+                progress()
             target.write_bytes(b"x" * (31 if target.name in self.bad_size else 64))
             return {"local": destination}
         raise AssertionError((operation, args))
@@ -142,6 +145,85 @@ class WorkflowTest(unittest.TestCase):
         self.wait_for(lambda job: job["state"] == "done")
         self.assertEqual(self.baidu.writes.count(self.baidu.files[0]["name"]), 1)
         self.assertEqual(self.baidu.writes.count(self.baidu.files[1]["name"]), 2)
+
+    def test_stop_continue_and_delete_preserves_completed_files(self):
+        selection = {**self.choose(), "files": ["101"]}
+        self.baidu.show_cloud = True
+        key = self.post("/api/jobs", selection, 202)["id"]
+        self.wait_for(lambda job: job["state"] == "saved")
+        route = "/api/jobs/" + key
+        target = self.media / "电视" / self.baidu.files[0]["name"]
+        self.post(route + "/download", {"destination": "电视"}, 202)
+        self.wait_for(lambda job: job["files"][0]["received"] == 16)
+        self.post(route + "/delete", {}, 409)
+        self.post(route + "/stop", {}, 202)
+        self.wait_for(lambda job: job["state"] == "download_stopped")
+        self.assertFalse(target.exists())
+        self.baidu.block_after_partial.set()
+        self.post(route + "/download", {"destination": "电视"}, 202)
+        self.wait_for(lambda job: job["state"] == "done")
+        self.post(route + "/delete", {})
+        self.assertEqual(self.client.get("/api/jobs").get_json()["jobs"], [])
+        self.assertEqual(target.stat().st_size, 64)
+
+    def test_native_download_pauses_and_resumes_same_task(self):
+        self.baidu.show_cloud = True
+        native = FnOS()
+        native.host = "nas.local"
+        status, task = 3, None
+        submissions = []
+        name = self.baidu.files[0]["name"]
+
+        def commands(*args, **options):
+            nonlocal status, task
+            if args[1:2] == ("ls",):
+                return {"list": [{"fs_id": "201", "path": args[2] + "/" + name, "server_filename": name, "size": 64}]}
+            if args[1:2] == ("download",):
+                self.assertEqual(args[3], "201")
+                self.assertIn("--yes", args)
+                task = {"id": "native-1", "targetPath": args[2], "currentSize": 16}
+                submissions.append(args[2])
+                return {"status": "submitted"}
+            if args[1:3] == ("task", "list"):
+                group = args[args.index("--state") + 1]
+                matches = task and (group == "completed") == (status == 5)
+                return {"list": [{**task, "status": status}] if matches else []}
+            if args[1:3] == ("task", "pause"):
+                self.assertEqual(args[3], "native-1")
+                status = 4
+                return {}
+            if args[1:3] == ("task", "resume"):
+                self.assertEqual(args[3], "native-1")
+                stage = self.media / task["targetPath"].split("/影视/", 1)[1]
+                (stage / name).write_bytes(b"x" * 64)
+                task["currentSize"] = 64
+                status = 5
+                return {}
+            self.fail(f"unexpected native command: {args}")
+
+        native.run = commands
+        app = create_app(
+            data=self.root / "native-data", media=self.media, display_root="/vol1/1000/影视",
+            password="", baidu=self.baidu, fnos=native, monitor=False,
+        )
+        self.client = app.test_client()
+        selection = {**self.choose(), "files": ["101"]}
+        key = self.post("/api/jobs", selection, 202)["id"]
+        self.wait_for(lambda job: job["state"] == "saved")
+        route = "/api/jobs/" + key
+        target = self.media / "电视" / name
+        self.post(route + "/download", {"destination": "电视"}, 202)
+        self.wait_for(lambda job: job["files"][0]["received"] == 16)
+        self.post(route + "/stop", {}, 202)
+        stopped = self.wait_for(lambda job: job["state"] == "download_stopped")
+        self.assertEqual(stopped["provider"], "fnos")
+        self.assertEqual(stopped["files"][0]["received"], 16)
+        self.assertFalse(target.exists())
+        self.post(route + "/download", {"destination": "电视"}, 202)
+        self.wait_for(lambda job: job["state"] == "done")
+        self.assertEqual(len(submissions), 1)
+        self.assertEqual(self.baidu.writes, [])
+        self.assertEqual(target.stat().st_size, 64)
 
     def test_rejects_unlisted_ids_and_cross_origin_style_requests(self):
         selection = self.choose()
