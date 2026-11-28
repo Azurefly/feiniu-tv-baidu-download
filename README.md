@@ -1,89 +1,113 @@
 # 飞牛影视入库
 
-面向家庭局域网的单页应用。用爱盼查找百度分享，查看实际文件，手动确认、转存百度网盘，再把所选文件下载到飞牛 NAS。
+在飞牛 NAS 上运行的家庭局域网应用。用爱盼查找百度网盘分享，在弹窗里按季、按期确认文件，转存到百度网盘，再下载到指定的 NAS 目录。
 
-## 在飞牛 fnOS 部署
+[快速部署](#快速部署) · [搜索和下载](#搜索和下载) · [飞牛原生下载](#飞牛原生下载) · [常见问题](#常见问题)
 
-1. 从 GitHub 下载源码 ZIP 并在飞牛上解压。准备一个可写的本地影视目录。
-2. 将项目内的 .env.example 复制为 .env，填写下面的选项。
+## 快速部署
 
-| 配置 | 用途 |
+准备启用了 Docker Compose 的飞牛 NAS，以及一个已创建的影视目录。容器以 UID `1000` 运行，该用户需要目录写入权限。影视目录应位于支持硬链接的本地文件系统上，例如 Btrfs 或 ext4。
+
+### 1. 下载部署文件
+
+在飞牛的 SSH 终端运行 `uname -m`。从同一个发布版本下载 `compose.yaml`、`SHA256SUMS` 和下表中的镜像压缩包，放到飞牛上的同一项目目录。下面的命令以 v1.0.2 为例。[GitHub Releases](https://github.com/Azurefly/feiniu-tv-baidu-download/releases/tag/v1.0.2)
+
+| `uname -m` 输出 | 镜像压缩包 |
 | --- | --- |
-| NAS_BIND_IP | 飞牛的局域网 IP |
-| NAS_WEB_PORT | 页面端口，默认 8088 |
-| NAS_MEDIA_DIR | 飞牛影视根目录的绝对路径，例如 /vol1/1000/影视 |
-| NAS_WEB_PASSWORD | 页面密码，至少 8 个字符。登录用户名为 admin |
-| AIPAN_HTTPS_PROXY | 可选。给爱盼搜索设置飞牛能访问的出站代理 |
+| `x86_64` | `feiniu-tv-baidu-download-linux-amd64.tar.gz` |
+| `aarch64` | `feiniu-tv-baidu-download-linux-arm64.tar.gz` |
 
-容器以 UID 1000 运行。请给该用户影视目录的写入权限。下载的临时文件和最终文件都在这个挂载内，使用支持硬链接的本地文件系统，例如 Btrfs 或 ext4。
+### 2. 新建 `.env`
 
-### 使用预构建镜像
+在项目目录新建 `.env`，修改示例 IP、影视目录和密码。用户名为 `admin`，密码至少 8 个字符。完整配置项见 [`.env.example`](.env.example)。
 
-Docker 镜像源出现 401 或连接超时时，可以直接导入镜像。用 uname -m 查看飞牛架构，在 [v1.0.2 发布页](https://github.com/Azurefly/feiniu-tv-baidu-download/releases/tag/v1.0.2) 下载对应的 tar.gz。x86_64 选 amd64，aarch64 选 arm64。把压缩包和已填写的 .env 放在项目目录。
+```dotenv
+NAS_BIND_IP=192.168.1.20
+NAS_WEB_PORT=8088
+NAS_MEDIA_DIR="/vol1/1000/影视"
+NAS_WEB_PASSWORD=
+```
+
+### 3. 导入镜像并启动
+
+在项目目录运行。ARM 飞牛把 `arch` 改为 `arm64`。使用其他发布版本时，把 `version` 改为对应版本号。
 
 ```bash
-arch=amd64  # ARM 飞牛改成 arm64
-sudo docker load -i "feiniu-tv-baidu-download-linux-$arch.tar.gz"
-image=$(sudo docker compose --env-file .env config --images)
-sudo docker tag "feiniu-tv-baidu-download:1.0.2-$arch" "$image"
-sudo docker compose --env-file .env up -d --no-build --pull never
+arch=amd64
+version=1.0.2
+archive="feiniu-tv-baidu-download-linux-$arch.tar.gz"
+
+sudo docker compose --env-file .env config --quiet &&
+  awk -v archive="$archive" '$2 == archive' SHA256SUMS | sha256sum -c - &&
+  sudo docker load -i "$archive" &&
+  image=$(sudo docker compose --env-file .env config --images) &&
+  sudo docker tag "feiniu-tv-baidu-download:$version-$arch" "$image" &&
+  sudo docker compose --env-file .env up -d --no-build --pull never
 ```
 
-此方式无需在飞牛上拉取基础镜像或构建。首次启动时，容器从百度官方 CDN 安装经过校验的 bdpan CLI，并写入持久卷。爱盼搜索和百度网盘操作需要网络。
+从局域网打开 `http://飞牛局域网IP:8088`，用 `admin` 和刚才设置的密码登录。首次启动时，容器需要联网从百度官方 CDN 安装并校验 `bdpan`。
 
-### 从源码构建
+### 升级或从源码构建
 
-可访问 Docker 镜像源时，在项目目录用 sudo docker compose --env-file .env up -d --build 启动，也可用飞牛 Docker 的 Compose 项目功能启动。
+- **升级现有部署**。在原项目目录放入新版本的 `compose.yaml`、`SHA256SUMS` 和镜像包，沿用现有 `.env`，按上面的步骤导入并启动。授权和任务记录存放在当前 Compose 项目的 `media-data` 卷，影视文件保存在 `NAS_MEDIA_DIR`。
+- **从源码构建**。在源码目录准备 `.env`，执行 `sudo docker compose --env-file .env up -d --build`。构建需要访问基础镜像源及项目依赖的下载地址。
 
-启动后打开 http://飞牛局域网IP:8088，用 admin 和页面密码登录。页面只绑定配置的局域网 IP。
+## 搜索和下载
 
-首次点击「连接百度网盘」，用飞牛上已经登录的**同一个百度账号**确认官方授权。授权页会在单独的浏览器标签中打开。回到本页点击「我已完成授权」。官方 bdpan 的授权与飞牛百度网盘套件的会话独立，之后的搜索、浏览分享目录、转存、下载、重试和状态查看都在本页完成。
+1. **首次连接百度网盘**。点击右上角「连接百度网盘」，依次选择「同意并获取授权入口」和「打开百度授权页」。使用自己的百度账号确认授权，回到应用点击「我已完成授权」。这一步用于浏览和转存分享。
+2. **搜索并打开分享**。填节目名称、季数和期数，搜索后点击「查看文件」。爱盼按节目和季搜索，期数用于弹窗内的文件筛选。已有分享可通过「粘贴百度分享」打开。
+3. **确认文件**。在弹窗内点「打开」进入子目录，点「返回上一级」或目录路径返回。切换目录会保留勾选。以《现在就出发》第 4 季第 7 期为例，明确匹配的第 7 期正片上、下和加更会预选。日期命名或同一内容有多个版本时，请查看「待确认」并手动勾选。
+4. **转存后下载**。点「转存所选」后，页面切到「任务」标签。等任务显示「已转存 · 待下载」，确认 NAS 目标子目录，再点「下载到 NAS」。目标子目录相对于 `NAS_MEDIA_DIR`，留空时下载到影视根目录。
+5. **管理任务**。任务在 NAS 后台运行。下载中可点「停止」，停止后可点「继续」，失败可重试未完成文件。删除任务只移除记录，已保存的文件会保留。进度显示已下载字节和已完成文件数，所有文件写入目标目录并通过大小校验后显示 100%。
 
-## 使用飞牛原生百度网盘下载
+## 飞牛原生下载
 
-在飞牛应用中心安装并登录「百度网盘」，登录的百度账号需要和转存使用的账号一致。编辑 .env，填写飞牛管理页面的 HTTPS 主机和端口。
+配置后可把下载交给飞牛的百度网盘应用，使用该应用登录的账号和设备权益。飞牛授权功能需要 fnOS 1.2.0800 或更高版本，原生下载还需要当前系统的授权网关支持百度网盘应用接口。[飞牛授权说明](https://help.fnnas.com/articles/v1/settings/authorize) · [百度网盘接口说明](https://github.com/fnnas-labs/fnos-cli-skill/blob/main/skills/fnos-cli/reference/baidu-netdisk.md)
+
+1. 在飞牛应用中心安装并登录「百度网盘」，使用与本页转存相同的百度账号。`NAS_MEDIA_DIR` 填实际存储路径，例如 `/vol1/1000/影视`。
+2. 在 `.env` 增加下面两项。`FNOS_PORT` 使用飞牛**管理页面的 HTTPS 端口**，示例中的 `5667` 按实际设置替换。然后执行 `sudo docker compose --env-file .env up -d --no-build --pull never` 应用配置。
+
+   ```dotenv
+   FNOS_HOST=192.168.1.20
+   FNOS_PORT=5667
+   ```
+
+3. 打开本页右上角的百度网盘弹窗，在「飞牛原生下载」区域点击「获取飞牛授权入口」，再点「打开飞牛授权页」。在飞牛页面勾选「百度网盘」权限，复制一次性授权码，回到弹窗填入并点击「完成飞牛授权」。请在 5 分钟内完成。
+4. 看到「已连接」后即可提交下载。如果显示「飞牛设备会员权益有效」，说明飞牛接口确认当前设备有会员权益。实际下载速度以任务和网络表现为准。
+
+留空 `FNOS_HOST` 时，由 `bdpan` 下载。`FNOS_KEYRING_PASSWORD` 可在首次原生授权前设置，默认使用 `NAS_WEB_PASSWORD` 解锁容器内的凭据存储。
+
+### 自签 HTTPS 证书
+
+优先使用容器能访问的管理端主机名，并为该主机名配置容器信任的 HTTPS 证书。如果你的局域网飞牛使用自签证书，且你已核实目标设备，可显式设置 `FNOS_TLS_INSECURE=1`，这会跳过容器到飞牛管理端的 HTTPS 证书校验。修改 `.env` 后重新执行启动命令。
+
+## 常见问题
+
+| 现象 | 处理方式 |
+| --- | --- |
+| `NAS_MEDIA_DIR is missing a value` | 在项目目录的 `.env` 填写飞牛上已存在的绝对目录，启动时指定 `--env-file .env`。 |
+| 访问 `/var/run/docker.sock` 提示 `permission denied` | 在飞牛 SSH 终端用 `sudo docker compose ...` 执行部署命令。 |
+| 构建镜像时，镜像源返回 `401 Unauthorized` 或超时 | 使用上面的预构建镜像部署步骤。 |
+| 爱盼搜索报 HTTPS 握手失败，宿主机访问也出现 `curl (35)` | 给爱盼配置下方的搜索代理，或使用「粘贴百度分享」。 |
+| 飞牛授权提示过期或与入口不匹配 | 回到弹窗重新获取入口，打开新入口后在 5 分钟内填回新的授权码。 |
+| 飞牛原生接口返回 `403` | 在飞牛「我的账号 → 授权管理」检查百度网盘权限。权限已勾选时，确认当前 fnOS 授权网关支持百度网盘应用接口。[飞牛接口文档](https://github.com/fnnas-labs/fnos-cli-skill/blob/main/skills/fnos-cli/reference/baidu-netdisk.md) |
+| 下载提示目标目录已有同名文件 | 检查 NAS 上的现有文件。本项目会保留该文件并报告冲突。 |
+
+### 爱盼搜索代理
+
+在 `.env` 里填写飞牛可访问的代理地址，然后执行 `sudo docker compose --env-file .env up -d --no-build --pull never`。代理只用于爱盼搜索。HTTP 代理使用 `http://`，需要通过代理解析域名的 SOCKS5 代理使用 `socks5h://`。
 
 ```dotenv
-FNOS_HOST=192.168.1.20
-FNOS_PORT=5667
+AIPAN_HTTPS_PROXY=http://192.168.1.10:7890
 ```
 
-端口以飞牛管理页面的实际配置为准。如果局域网飞牛使用的是自签证书，可为这一连接显式设置 `FNOS_TLS_INSECURE=1`。重建容器后，打开本页右上角的百度网盘弹窗，获取飞牛授权入口，在飞牛授权页只保留百度网盘权限，再把一次性授权码填回弹窗。请在 5 分钟内完成授权。授权凭据保存在容器的 Secret Service 持久卷。可在首次授权前设置独立的 `FNOS_KEYRING_PASSWORD`，默认使用页面密码。
-
-授权成功后，新的下载会交给飞牛原生百度网盘应用，页面显示飞牛返回的设备会员状态。实际速度取决于账号权益、飞牛客户端和网络。留空 `FNOS_HOST` 时使用原有 bdpan 下载。
-
-## 飞牛无法连接爱盼
-
-如果爱盼搜索提示 HTTPS 握手失败，且飞牛宿主机访问爱盼也返回 curl 35 / HTTP 000，可让搜索通过你已有的代理出站。代理需要允许飞牛的地址访问。填入路由器或代理设备的局域网地址和代理端口。
-
-```dotenv
-AIPAN_HTTPS_PROXY=http://192.168.1.20:7890
-```
-
-SOCKS 代理可使用 socks5h://。修改 .env 后，用原部署命令重新启动容器。该设置只用于爱盼查询，百度网盘操作按原来的网络路径运行。
-
-## 使用
-
-1. 填节目名、季数、期数。爱盼按节目和季搜索。也可粘贴已有的百度分享链接并输入提取码。
-2. 点击「查看文件」打开弹窗。在弹窗内进入子目录、返回上一级或使用「扫描子目录」，已勾选的文件会保留。
-3. 确认复选框。明确匹配的正片上下和加更会预选。「第 7 期加更」与「第 7 期还有加更」属于不同条目。日期命名、同内容多版本等待确认项默认留空。可逐个改选。
-4. 点「转存所选」。后台确认本次选中的具体文件出现在百度网盘的应用数据目录后，「任务」标签页会出现「下载到 NAS」。
-5. 确认 NAS 目标子目录，点「下载到 NAS」。进度条显示已下载的字节和通过校验的文件数。所选文件全部写入目标目录并通过大小校验后显示 100%。同名文件会保留，页面会提示冲突。
-6. 在「任务」标签页可停止和继续下载。删除任务会移除本页的任务记录并保留已经保存的文件。
-
-转存和下载分开提交。关闭页面后任务继续。服务重启后会恢复转存确认，下载中断的任务可从页面重试未完成文件。百度授权和任务记录存于 Docker 持久卷，媒体文件写入 NAS_MEDIA_DIR。
-
-爱盼是上游站点，遇到接口限流、访问限制或搜索超时时可粘贴已有的百度分享。需要百度账号有权访问相应分享，下载速度和限额以账号和网络实际情况为准。
-
-## 验证
+## 开发与测试
 
 ```bash
 python -m pip install -r requirements.txt
 python -m unittest discover -s tests -v
 ```
 
-测试用模拟网盘验证分期筛选、手动勾选、选择性转存、两步触发、下载进度、落盘校验、失败重试、停止与继续，以及原生下载任务关联。真实授权与下载需在用户的百度网盘账号及目标 NAS 目录上验证。
+测试使用模拟网盘覆盖分期筛选、手动勾选、转存、进度、落盘校验、停止和继续。真实下载和设备会员权益可以在自己的飞牛上验证。
 
-- [百度官方 bdpan CLI](https://github.com/baidu-netdisk/bdpan-storage)
-- [爱盼项目](https://github.com/unilei/aipan-netdisk-search)
-- [飞牛原生百度网盘 CLI 接口](https://github.com/fnnas-labs/fnos-cli-skill/blob/main/skills/fnos-cli/reference/baidu-netdisk.md)
+[爱盼项目](https://github.com/unilei/aipan-netdisk-search) · [百度官方 bdpan CLI](https://github.com/baidu-netdisk/bdpan-storage)
