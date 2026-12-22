@@ -264,8 +264,11 @@ class Catalog:
             if key not in self.candidates and len(self.candidates) >= 500:
                 del self.candidates[next(iter(self.candidates))]
             existing = self.candidates.get(key, {})
+            password = record["password"]
+            if record["source"] == "manual" and not password:
+                password = existing.get("password", "")
             self.candidates[key] = {
-                **record, "password": record["password"] or existing.get("password", ""),
+                **record, "password": password,
                 "files": existing.get("files", {}), "expires": now + 3600,
             }
         return {"id": key, "title": record["title"], "source": record["source"]}
@@ -277,7 +280,7 @@ class Catalog:
                 raise ServiceError("这条搜索结果已过期，请重新搜索或粘贴分享链接。", 404)
             return candidate
 
-    def list_page(self, candidate, folder, page, password, timeout=20):
+    def _read_page(self, candidate, folder, page, password, timeout):
         args = ["transfer", "list", candidate["url"], "--page", str(page), "--page-size", "100"]
         if folder:
             args.extend(("--source-dir", folder["path"]))
@@ -288,11 +291,21 @@ class Catalog:
         files = [parsed for raw in raw_files if (parsed := parse_file(raw))]
         if raw_files and not files:
             raise ServiceError("分享目录返回了文件，但文件信息格式无法识别。")
+        if not folder and page == 1 and not any(item["directory"] or item["size"] is not None for item in files):
+            raise ServiceError("分享目录为空，或没有可打开的内容。", 422)
+        has_more = data.get("has_more", len(raw_files) >= 100) if isinstance(data, dict) else len(raw_files) >= 100
+        return files, str(has_more).lower() in {"1", "true"}
+
+    def check_share(self, record):
+        # A search probe must never authorize file IDs for transfer.
+        self._read_page(record, None, 1, record["password"], timeout=8)
+
+    def list_page(self, candidate, folder, page, password, timeout=20):
+        files, more = self._read_page(candidate, folder, page, password, timeout)
         with self.lock:
             candidate["files"].update((item["id"], item) for item in files)
             candidate["password"] = password
-        has_more = data.get("has_more", len(raw_files) >= 100) if isinstance(data, dict) else len(raw_files) >= 100
-        return files, str(has_more).lower() in {"1", "true"}
+        return files, more
 
     def browse(self, key, filters, body, scan=False):
         candidate = self.get(key)

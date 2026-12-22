@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from app import Search, create_app
-from catalog import AipanError, classify, source_search
+from catalog import AipanError, ServiceError, classify, source_search
 from fnos import FnOS
 from jobs import Baidu, Jobs
 
@@ -110,6 +110,93 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(next(file["kind"] for file in files if file["id"] == "107"), "review")
         self.assertFalse(any(file["suggested"] for file in files if file["id"] in {"105", "106", "108"}))
         return {"candidate": candidate["id"], "files": ["101", "102", "103", "104"], **self.filters}
+
+    @staticmethod
+    def hits(*names):
+        return [{"url": "https://pan.baidu.com/s/" + name, "title": name, "source": "pansou",
+                 "password": "a9Bc"} for name in names]
+
+    def test_search_lists_only_openable_shares_and_never_selects_files(self):
+        hits = self.hits("video", "expired", "badcode", "empty", "timeout", "malformed", "unknownsize", "folder")
+
+        def probe(*args, timeout):
+            self.assertEqual(args[:2], ("transfer", "list"))
+            self.assertEqual(args[3:], ("--page", "1", "--page-size", "100", "-p", "a9Bc"))
+            self.assertLessEqual(timeout, 10)
+            key = args[2].split("/")[-1]
+            if key in {"expired", "badcode"}:
+                return Baidu.parse(json.dumps({"errno": 13004 if key == "expired" else 13003}), 1)
+            if key == "timeout":
+                raise ServiceError("超时", 504)
+            return {
+                "video": self.baidu.files,
+                "empty": [],
+                "malformed": [{"name": "no path"}],
+                "unknownsize": [{**self.baidu.files[0], "size": None}],
+                "folder": [{"fsid": 8, "path": "/第七期", "server_filename": "第七期", "isdir": 1}],
+            }[key]
+
+        with patch.object(Search, "get", return_value=hits), patch.object(self.baidu, "run", side_effect=probe):
+            data = self.post("/api/search", self.filters)
+        self.assertEqual([item["title"] for item in data["candidates"]], ["video", "folder"])
+        self.assertEqual(data["unconfirmed"], 2)
+        self.assertNotIn("a9Bc", str(data))
+        self.assertNotIn("pan.baidu.com", str(data))
+        key = data["candidates"][0]["id"]
+        self.post("/api/jobs", {**self.filters, "candidate": key, "files": ["101"]}, 400)
+        self.assertEqual(self.baidu.submissions, 0)
+        self.assertTrue(self.post("/api/candidates/" + key + "/files", self.filters)["files"])
+
+    def test_cached_search_rechecks_expiration_and_empty_root(self):
+        with patch("app.source_search", return_value=self.hits("first", "second", "third", "fourth")) as source:
+            key = self.post("/api/search", self.filters)["candidates"][0]["id"]
+            self.baidu.files = []
+            self.assertEqual(self.post("/api/search", self.filters)["candidates"], [])
+            source.assert_called_once()
+            self.post("/api/candidates/" + key + "/files", self.filters, 422)
+            with patch.object(self.baidu, "run", side_effect=ServiceError("过期", 422, 13004)):
+                self.assertEqual(self.post("/api/search", self.filters)["candidates"], [])
+
+    def test_stream_returns_fast_share_before_slow_failures(self):
+        release = threading.Event()
+        slow_started = threading.Event()
+
+        def probe(*args, **kwargs):
+            if args[2].endswith("/fast"):
+                self.assertTrue(slow_started.wait(2))
+                return self.baidu.files
+            slow_started.set()
+            self.assertTrue(release.wait(3))
+            raise ServiceError("超时", 504)
+
+        with patch.object(Search, "get", return_value=self.hits("slow", "fast", "hidden", "unreadable")), \
+                patch.object(self.baidu, "run", side_effect=probe) as run:
+            response = self.client.post("/api/search", json=self.filters,
+                                        headers={**self.headers, "Accept": "application/x-ndjson"})
+            updates = map(json.loads, response.response)
+            try:
+                self.assertEqual(next(updates)["checked"], 0)
+                first = next(updates)
+                self.assertEqual(first["candidate"]["title"], "fast")
+                self.assertEqual(first["checked"], 1)
+                self.assertLessEqual(run.call_count, Search.PARALLEL_CHECKS)
+            finally:
+                release.set()
+            rest = list(updates)
+            self.assertFalse(any("candidate" in item for item in rest))
+            self.assertEqual(rest[-1], {"checked": 4, "total": 4, "unconfirmed": 3})
+
+    def test_search_distinguishes_account_failure_from_no_results(self):
+        with patch.object(Search, "get", return_value=[]):
+            self.assertEqual(self.post("/api/search", self.filters)["candidates"], [])
+        with patch.object(Search, "get", return_value=self.hits("private")), \
+                patch.object(self.baidu, "run", side_effect=ServiceError("请连接百度网盘", 401)):
+            self.assertEqual(self.post("/api/search", self.filters, 401)["error"], "请连接百度网盘")
+            response = self.client.post("/api/search", json=self.filters,
+                                        headers={**self.headers, "Accept": "application/x-ndjson"})
+            updates = list(map(json.loads, response.response))
+            self.assertEqual(updates[-1], {"error": "请连接百度网盘"})
+            self.assertNotIn("private", str(updates))
 
     def test_manual_selection_then_download_and_verify(self):
         selection = self.choose()

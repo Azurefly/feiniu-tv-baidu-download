@@ -1,10 +1,12 @@
 import hmac
+import json
 import os
 import threading
 import time
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 
-from flask import Flask, jsonify, request, send_from_directory
+from flask import Flask, Response, jsonify, request, send_from_directory
 from waitress import serve
 
 from catalog import AipanError, Catalog, ServiceError, clean_share, explicit_seasons, normalize, safe_name, source_search
@@ -35,9 +37,12 @@ def filters_from(body):
 
 
 class Search:
+    PARALLEL_CHECKS = 3
+
     def __init__(self):
         self.cache = {}
         self.lock = threading.Lock()
+        self.checks = ThreadPoolExecutor(max_workers=self.PARALLEL_CHECKS, thread_name_prefix="share-check")
 
     def get(self, filters):
         title, season = filters["title"], filters["season"]
@@ -85,6 +90,38 @@ class Search:
                 self.cache.pop(next(iter(self.cache)))
             self.cache[cache_key] = (time.monotonic() + (180 if result else 30), result)
         return result
+
+    def verified(self, results, catalog):
+        # Only cache the upstream hits. A share can expire between two identical searches.
+        pending = {}
+        remaining = iter(enumerate(results))
+        checked = unconfirmed = 0
+        yield {"checked": 0, "total": len(results), "unconfirmed": 0}
+        try:
+            while checked < len(results):
+                while len(pending) < self.PARALLEL_CHECKS:
+                    item = next(remaining, None)
+                    if item is None:
+                        break
+                    pending[self.checks.submit(catalog.check_share, item[1])] = item
+                done, _ = wait(pending, return_when=FIRST_COMPLETED)
+                for future in done:
+                    index, record = pending.pop(future)
+                    checked += 1
+                    update = {"checked": checked, "total": len(results)}
+                    try:
+                        future.result()
+                    except ServiceError as error:
+                        if error.code in {401, 403, 503}:
+                            raise
+                        if error.code >= 500:
+                            unconfirmed += 1
+                    else:
+                        update.update(candidate=catalog.register(record), index=index)
+                    yield {**update, "unconfirmed": unconfirmed}
+        finally:
+            for future in pending:
+                future.cancel()
 
 
 def create_app(*, data, media, display_root, password, baidu=None, fnos=None, monitor=True):
@@ -166,7 +203,24 @@ def create_app(*, data, media, display_root, password, baidu=None, fnos=None, mo
     @app.post("/api/search")
     def find():
         results = search.get(filters_from(request_object()))
-        return {"candidates": [catalog.register(record) for record in results]}
+        updates = search.verified(results, catalog)
+        if request.accept_mimetypes.best == "application/x-ndjson":
+            def stream():
+                try:
+                    for update in updates:
+                        yield json.dumps(update, ensure_ascii=False) + "\n"
+                except ServiceError as error:
+                    yield json.dumps({"error": str(error)}, ensure_ascii=False) + "\n"
+                finally:
+                    updates.close()
+
+            return Response(stream(), mimetype="application/x-ndjson", headers={"X-Accel-Buffering": "no"})
+
+        candidates = []
+        for update in updates:
+            if "candidate" in update:
+                candidates.append((update["index"], update["candidate"]))
+        return {"candidates": [item for _, item in sorted(candidates)], "unconfirmed": update["unconfirmed"]}
 
     @app.post("/api/candidates")
     def add_candidate():

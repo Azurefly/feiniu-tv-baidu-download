@@ -2,7 +2,7 @@
 
 const $ = (id) => document.getElementById(id);
 const state = {
-  candidates: [], filters: {}, current: null, sequence: 0,
+  search: null, filters: {}, current: null, sequence: 0,
   jobs: [], jobSignature: "", root: "", drafts: new Map(), expanded: new Set(),
 };
 const labels = {
@@ -39,10 +39,33 @@ function bytes(size) {
   return new Intl.NumberFormat("zh-CN", { maximumFractionDigits: index ? 1 : 0 }).format(size) + " " + ["B", "KB", "MB", "GB"][index];
 }
 
-async function api(path, body) {
+async function api(path, body, { signal, onUpdate } = {}) {
   const response = await fetch(path, body === undefined ? {} : {
-    method: "POST", headers: { "Content-Type": "application/json", "X-NAS-Media": "1" }, body: JSON.stringify(body),
+    method: "POST", signal, body: JSON.stringify(body),
+    headers: {
+      "Content-Type": "application/json", "X-NAS-Media": "1",
+      Accept: onUpdate ? "application/x-ndjson" : "application/json",
+    },
   });
+  if (response.ok && onUpdate) {
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let pending = "";
+    let last;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done || signal.aborted) break;
+      const lines = (pending + decoder.decode(value, { stream: true })).split("\n");
+      pending = lines.pop();
+      for (const line of lines) {
+        last = JSON.parse(line);
+        if (last.error) throw new Error(last.error);
+        onUpdate(last);
+      }
+    }
+    if (!last || last.checked !== last.total) throw new Error("分享检查中断，请重新搜索。");
+    return last;
+  }
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {
     const error = new Error(data.error || (response.status === 401 ? "页面登录已失效。" : "服务暂时不可用，请稍后重试。"));
@@ -61,21 +84,25 @@ function filterValues() {
   };
 }
 
-function showCandidates() {
-  const container = $("results");
-  container.replaceChildren();
-  $("result-count").textContent = state.candidates.length ? state.candidates.length + " 条分享" : "";
-  for (const candidate of state.candidates) {
-    const row = element("article", "result-row");
-    const details = element("div");
-    details.append(
-      element("strong", "", candidate.title),
-      element("p", "quiet", candidate.source === "manual" ? "手动添加 · 百度网盘" : "爱盼 · 百度网盘"),
-    );
-    const open = button("查看文件", "secondary", () => openCandidate(candidate));
-    row.append(details, open);
-    container.append(row);
-  }
+function showResultCount() {
+  const count = $("results").childElementCount;
+  $("result-count").textContent = count ? count + " 条可用分享" : "";
+}
+
+function showCandidate(candidate) {
+  const id = "share-" + candidate.id;
+  if ($(id)) return;
+  const row = element("article", "result-row");
+  row.id = id;
+  const details = element("div");
+  details.append(
+    element("strong", "", candidate.title),
+    element("p", "quiet", candidate.source === "manual" ? "手动添加 · 百度网盘" : "爱盼 · 百度网盘"),
+  );
+  row.append(details, button("查看文件", "secondary", () => openCandidate(candidate)));
+  if (candidate.source === "manual") $("results").prepend(row);
+  else $("results").append(row);
+  showResultCount();
 }
 
 function selectTab(tab) {
@@ -147,6 +174,11 @@ async function loadFiles({ page = 1, scan = false, password } = {}) {
       ...state.filters, folder_id: folder?.id ?? null, page, scan, ...(password ? { password } : {}),
     });
     if (token !== state.sequence) return;
+    if (!folder && page === 1) {
+      if (current.hidden) message("search-message", "");
+      current.hidden = false;
+      showCandidate(current.candidate);
+    }
     for (const file of result.files) {
       if (file.edition) current.confirmed.set(file.id, file);
     }
@@ -178,6 +210,15 @@ async function loadFiles({ page = 1, scan = false, password } = {}) {
     $("code-form").reset();
   } catch (error) {
     if (token !== state.sequence) return;
+    if ((!folder && page === 1) || [13003, 13004].includes(error.baiduCode)) {
+      current.hidden = true;
+      $("share-" + current.candidate.id)?.remove();
+      showResultCount();
+      current.selected.clear();
+      current.confirmed.clear();
+      current.decisions.clear();
+      if (!$("results").childElementCount) message("search-message", "暂无可打开的分享，请重新搜索或粘贴分享链接。");
+    }
     message("files-message", error.message, true);
     if (error.baiduCode === 13003) $("code-form").hidden = false;
   } finally {
@@ -459,22 +500,40 @@ async function finishFnOSAuthorization(event) {
   }
 }
 
+function beginSearch() {
+  state.search?.abort();
+  state.search = new AbortController();
+  return state.search.signal;
+}
+
 $("search-form").addEventListener("submit", async (event) => {
   event.preventDefault();
-  const submit = event.submitter || $("search-form").querySelector("button");
-  submit.disabled = true;
+  const signal = beginSearch();
   state.filters = filterValues();
-  state.candidates = [];
+  $("results").replaceChildren();
+  showResultCount();
   closeBrowser();
   message("search-message", "正在爱盼搜索百度网盘资源…");
   try {
-    state.candidates = (await api("/api/search", state.filters)).candidates;
-    showCandidates();
-    message("search-message", state.candidates.length ? "" : "没有找到百度网盘结果。可换个节目名或季数再试。");
+    const result = await api("/api/search", state.filters, {
+      signal,
+      onUpdate({ candidate, checked, total }) {
+        if (candidate) showCandidate(candidate);
+        message("search-message", "正在检查分享 " + checked + " / " + total + "，只显示能打开的结果。");
+      },
+    });
+    if (signal.aborted) return;
+    const empty = !$("results").childElementCount;
+    if (result.unconfirmed) {
+      message("search-message", result.unconfirmed + " 条分享暂时无法验证，已隐藏。可稍后重新搜索。", empty);
+    } else if (empty) {
+      message("search-message", result.total ? "没有可打开的分享。可换个关键词，或粘贴带提取码的链接。"
+        : "没有找到百度网盘结果。可换个节目名或季数再试。");
+    } else {
+      message("search-message", "");
+    }
   } catch (error) {
-    message("search-message", error.message, true);
-  } finally {
-    submit.disabled = false;
+    if (!signal.aborted) message("search-message", error.message, true);
   }
 });
 
@@ -494,22 +553,23 @@ $("paste-toggle").addEventListener("click", () => {
 
 $("paste-form").addEventListener("submit", async (event) => {
   event.preventDefault();
+  const signal = beginSearch();
   const submit = event.submitter;
   submit.disabled = true;
   try {
     state.filters = filterValues();
     const candidate = await api("/api/candidates", {
       ...state.filters, url: $("share").value, password: $("share-password").value,
-    });
+    }, { signal });
+    if (signal.aborted) return;
     closeBrowser();
-    state.candidates = [candidate, ...state.candidates.filter((item) => item.id !== candidate.id)];
     $("paste-form").reset();
     $("paste-form").hidden = true;
     $("paste-toggle").setAttribute("aria-expanded", "false");
     message("search-message", "");
     await openCandidate(candidate);
   } catch (error) {
-    message("search-message", error.message, true);
+    if (!signal.aborted) message("search-message", error.message, true);
   } finally {
     submit.disabled = false;
   }
