@@ -1,20 +1,25 @@
+import json
 import os
+import sqlite3
 import subprocess
 import tempfile
 import threading
 import time
 import unittest
+from contextlib import closing
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from app import Search, create_app
 from catalog import AipanError, classify, source_search
 from fnos import FnOS
+from jobs import Baidu, Jobs
 
 
 class FakeBaidu:
     def __init__(self):
         self.selected = []
+        self.submissions = 0
         self.writes = []
         self.block_after_partial = threading.Event()
         self.show_cloud = False
@@ -38,6 +43,7 @@ class FakeBaidu:
         if operation == "transfer" and args[0] == "list":
             return {"files": self.files, "has_more": False}
         if operation == "transfer" and args[0] == "select":
+            self.submissions += 1
             self.selected = args[args.index("--fsid") + 1].split(",")
             self.cloud = args[args.index("-d") + 1]
             return {"status": "submitted", "task_id": "test-task"}
@@ -145,6 +151,97 @@ class WorkflowTest(unittest.TestCase):
         self.wait_for(lambda job: job["state"] == "done")
         self.assertEqual(self.baidu.writes.count(self.baidu.files[0]["name"]), 1)
         self.assertEqual(self.baidu.writes.count(self.baidu.files[1]["name"]), 2)
+
+    def test_listing_needs_authorization_then_rechecks_without_resubmitting(self):
+        selection = self.choose()
+        original_run = self.baidu.run
+
+        def expired(operation, *args, **kwargs):
+            if operation == "ls":
+                return Baidu.parse('{"code":2,"data":{"status":"confirmation_required"}}', 1)
+            return original_run(operation, *args, **kwargs)
+
+        with patch.object(self.baidu, "run", side_effect=expired):
+            key = self.post("/api/jobs", selection, 202)["id"]
+            job = self.wait_for(lambda job: job["state"] == "transfer_unconfirmed")
+        self.assertTrue(job["can_recheck"])
+        self.assertIn("授权", job["message"])
+        self.post("/api/jobs/" + key + "/download", {"destination": ""}, 409)
+        self.assertEqual(self.post("/api/jobs", selection, 202)["id"], key)
+        self.baidu.show_cloud = True
+        self.post("/api/jobs/" + key + "/recheck", {}, 202)
+        self.wait_for(lambda job: job["state"] == "saved")
+        self.assertEqual(self.baidu.submissions, 1)
+
+    def test_unconfirmed_job_can_be_removed_after_timeout(self):
+        with patch("jobs.TRANSFER_CHECK_SECONDS", 0):
+            key = self.post("/api/jobs", self.choose(), 202)["id"]
+            job = self.wait_for(lambda job: job["state"] == "transfer_unconfirmed")
+        self.assertIn("超时", job["message"])
+        self.post("/api/jobs/" + key + "/delete", {})
+        self.assertEqual(self.client.get("/api/jobs").get_json()["jobs"], [])
+
+    def test_existing_expired_task_checks_only_its_own_directory(self):
+        key = "old-task"
+        cloud = "/apps/bdpan/飞牛影视/" + key
+        old = {
+            "id": key, "state": "transfer_pending", "cloud": cloud, "check_until": 1,
+            "files": [{"name": "a.mp4", "size": 10}, {"name": "b.mp4", "size": 20}],
+            "title": "旧任务", "created": 1, "upstream_id": "old-id",
+        }
+        data = self.root / "data"
+        with closing(sqlite3.connect(data / "jobs.sqlite3")) as db, db:
+            db.execute("INSERT INTO jobs VALUES (?,?,?,?)", (key, "old", 1, json.dumps(old)))
+        drive = Mock()
+        jobs = Jobs(data, self.media, "/vol1/1000/影视", drive, Mock(enabled=False))
+        self.assertGreater(jobs.get(key)["check_until"], time.time())
+        drive.run.return_value = [
+            {"path": cloud + "/a.mp4", "size": "10"},
+            {"path": cloud + "/b.mp4", "size": 30},
+            {"path": cloud + "2/b.mp4", "size": 20},
+            {"path": cloud + "/../b.mp4", "size": 20},
+        ]
+        jobs.check_transfer(key)
+        pending = jobs.get(key)
+        self.assertEqual(pending["state"], "transfer_pending")
+        self.assertIn("1/2", pending["message"])
+        self.assertEqual([item["confirmed"] for item in jobs.public(pending)["files"]], [True, False])
+        pending["check_until"] = 1
+        jobs.put(pending)
+        jobs.check_transfer(key)
+        paused = jobs.get(key)
+        self.assertEqual(paused["state"], "transfer_unconfirmed")
+        self.assertIn("1/2", paused["message"])
+        self.assertEqual(paused["upstream_id"], "old-id")
+        drive.run.side_effect = [
+            [{"path": cloud + "/a.mp4", "size": "10"}, {"path": cloud + "/下", "isdir": 1}],
+            [{"saved_path": "我的应用数据/bdpan/飞牛影视/old-task/下/b.mp4", "size": 20}],
+        ]
+        jobs.recheck(key)
+        jobs.transfer_pool.shutdown(wait=True)
+        saved = jobs.get(key)
+        self.assertEqual(saved["state"], "saved")
+        self.assertEqual(saved["files"][1]["remote"], cloud + "/下/b.mp4")
+        self.assertTrue(all(call.args[0] == "ls" for call in drive.run.call_args_list))
+
+    def test_native_listing_can_confirm_all_files_but_cannot_combine_accounts(self):
+        drive = Mock()
+        native = Mock(enabled=True)
+        jobs = Jobs(self.root / "data", self.media, "/vol1/1000/影视", drive, native)
+        selected = [{"id": "1", "name": "a.mp4", "size": 10}, {"id": "2", "name": "b.mp4", "size": 20}]
+        drive.run.return_value = {"status": "submitted"}
+        with patch.object(jobs, "schedule_check"):
+            job = jobs.transfer("fixture", "", selected, "示例", "示例")
+            jobs.transfer_pool.shutdown(wait=True)
+        cloud = job["cloud"]
+        files = [{"path": cloud + "/" + file["name"], "size": file["size"]} for file in job["files"]]
+        drive.run.return_value = files[:1]
+        native.run.return_value = {"list": files[1:]}
+        jobs.check_transfer(job["id"])
+        self.assertEqual(jobs.get(job["id"])["state"], "transfer_pending")
+        native.run.return_value = {"list": files}
+        jobs.check_transfer(job["id"])
+        self.assertEqual(jobs.get(job["id"])["state"], "saved")
 
     def test_stop_continue_and_delete_preserves_completed_files(self):
         selection = {**self.choose(), "files": ["101"]}

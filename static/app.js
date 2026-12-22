@@ -6,7 +6,7 @@ const state = {
   jobs: [], jobSignature: "", root: "", drafts: new Map(), expanded: new Set(),
 };
 const labels = {
-  transferring: "转存中", transfer_pending: "等待网盘确认", transfer_failed: "转存失败",
+  transferring: "转存中", transfer_pending: "核对网盘文件", transfer_unconfirmed: "转存待核实", transfer_failed: "转存失败",
   saved: "已转存 · 待下载", download_queued: "下载排队", downloading: "下载中",
   download_stopping: "正在停止", download_stopped: "已停止",
   verifying: "校验文件", done: "已完成", download_failed: "下载未完成",
@@ -248,9 +248,12 @@ function updateJobs(jobs, root) {
 function renderJob(job) {
   const card = element("article", "job" + (job.state === "done" ? " finished" : ""));
   const head = element("div", "job-head");
-  const failed = job.state.endsWith("_failed");
+  const failed = job.state.endsWith("_failed") || job.state === "transfer_unconfirmed";
   head.append(element("h3", "", job.title), element("span", "badge" + (failed ? " failed" : job.state === "done" ? " done" : ""), labels[job.state] || job.state));
   card.append(head, element("p", "note", job.message));
+  if (job.can_recheck) {
+    card.append(element("p", "quiet", "网盘目录 · " + job.cloud.replace(/^\/apps\//, "我的应用数据/")));
+  }
   if (job.provider === "fnos") card.append(element("p", "quiet", "下载工具 · 飞牛百度网盘"));
   if (job.destination !== null) {
     const total = job.files.reduce((sum, file) => sum + file.size, 0);
@@ -271,6 +274,9 @@ function renderJob(job) {
   const items = element("ul");
   for (const file of job.files) {
     const item = element("li", "", file.name);
+    if (typeof file.confirmed === "boolean") {
+      item.append(element("span", "quiet", file.confirmed ? " · 已核对" : " · 待核对"));
+    }
     if (file.error) item.append(element("p", "failure", file.error));
     items.append(item);
   }
@@ -309,25 +315,14 @@ function renderJob(job) {
     });
     card.append(form);
   }
-  if (job.state === "transfer_pending" && job.can_recheck) {
-    const retry = button("重新检查转存", "secondary", async () => {
-      retry.disabled = true;
-      try {
-        await api("/api/jobs/" + job.id + "/recheck", {});
-        await refreshJobs(true);
-      } catch (error) {
-        message("jobs-message", error.message, true);
-      } finally {
-        retry.disabled = false;
-      }
-    });
-    card.append(retry);
-  }
   const actions = element("div", "job-actions");
+  if (job.can_recheck) {
+    actions.append(jobAction(job, "重新检查转存", "recheck"));
+  }
   if (["download_queued", "downloading"].includes(job.state)) {
     actions.append(jobAction(job, "停止", "stop"));
   }
-  if (["saved", "transfer_failed", "download_stopped", "download_failed", "done"].includes(job.state)) {
+  if (["saved", "transfer_failed", "transfer_unconfirmed", "download_stopped", "download_failed", "done"].includes(job.state)) {
     actions.append(jobAction(job, "删除", "delete", "danger"));
   }
   if (actions.childElementCount) card.append(actions);

@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import unicodedata
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
@@ -19,9 +20,11 @@ from catalog import ServiceError, entries, parse_file, safe_name
 from fnos import PROVIDER, DownloadStopped
 
 ERRORS = {
+    -10: "百度网盘空间不足。",
     13003: "分享需要提取码，或提取码不正确。",
     13004: "分享已失效、已取消或不存在。",
     13041: "选择的文件已不属于这个分享。请重新查看目录。",
+    13045: "这是当前百度账号自己的分享，请核对分享链接。",
     13061: "选中的文件已经变化。请重新查看目录。",
     13071: "百度网盘正在处理其他转存，请稍后重试。",
     13072: "超出百度网盘的单次转存数量限制。",
@@ -55,9 +58,17 @@ class Baidu:
             raise ServiceError("请先连接百度网盘，或完成已经发起的百度授权。", 401)
         if details.get("status") == "submitted":
             return details
-        if returncode or data.get("code", 0) or data.get("errno", 0):
-            codes = (data.get("errno"), details.get("errno"), data.get("error"), data.get("code"))
+        codes = (data.get("errno"), details.get("errno"), data.get("code"))
+        if returncode or any(code not in (None, 0, "0", "") for code in codes):
+            error = str(data.get("error", ""))
+            if "token expired" in error.lower() or "授权已过期" in error:
+                raise ServiceError("百度网盘授权已过期，请在右上角重新连接百度网盘。", 401)
+            codes = (*codes, error)
             detected = re.findall(r"(?<!\d)-?\d{1,7}(?!\d)", " ".join(map(str, codes))[:1200])
+            if {"-6", "13998", "13080", "13081"}.intersection(detected):
+                raise ServiceError("百度网盘查询权限不足，请检查百度账号授权和权益。", 403, ambiguous=True)
+            if "-9" in detected:
+                raise ServiceError("百度网盘暂时找不到转存目录。", 404, -9, ambiguous=True)
             baidu_code = next((int(value) for value in detected if int(value) in ERRORS), None)
             if baidu_code:
                 raise ServiceError(ERRORS[baidu_code], 422, baidu_code)
@@ -133,6 +144,28 @@ class Baidu:
 
 
 DOWNLOAD_ACTIVE = {"download_queued", "downloading", "download_stopping", "verifying"}
+TRANSFER_CHECK_SECONDS = 120
+
+
+def cloud_entry(raw, directory):
+    """Only accept direct children of the directory requested from the cloud."""
+    if not isinstance(raw, dict):
+        return None
+    path = raw.get("path") or raw.get("remote_path") or raw.get("saved_path")
+    if not isinstance(path, str) or not path:
+        return None
+    visible = path.removeprefix("/")
+    if visible.startswith("我的应用数据/bdpan/"):
+        path = "/apps/" + visible.removeprefix("我的应用数据/")
+    elif not path.startswith("/"):
+        path = "/apps/bdpan/" + path if "/" in path else directory + "/" + path
+    location = PurePosixPath(path)
+    if location.parent != PurePosixPath(directory):
+        return None
+    name = raw.get("server_filename") or raw.get("name") or location.name
+    if name != location.name:
+        return None
+    return parse_file({**raw, "path": path, "name": name}, require_id=False)
 
 
 def relative_directory(value):
@@ -207,8 +240,14 @@ class Jobs:
             rows = db.execute("SELECT payload FROM jobs").fetchall()
         for row in rows:
             job = json.loads(row[0])
-            if job["state"] == "transferring":
-                job.update(state="transfer_pending", message="服务已重启，正在核对网盘里的文件。", check_until=time.time() + 120)
+            # Older releases stopped polling expired jobs without changing their state.
+            if job["state"] == "transferring" or (
+                job["state"] == "transfer_pending" and "checked_count" not in job
+            ):
+                job.update(
+                    state="transfer_pending", message="服务已重启，正在核对网盘里的文件。",
+                    checked_count=0, check_until=time.time() + TRANSFER_CHECK_SECONDS,
+                )
                 self.put(job)
             if job["state"] in DOWNLOAD_ACTIVE:
                 for item in job["files"]:
@@ -225,15 +264,16 @@ class Jobs:
             self.monitor.start()
 
     def watch_cloud(self):
-        while not self.stop.wait(7):
-            for job in self.list():
-                if job["state"] == "transfer_pending" and job.get("check_until", 0) > time.time():
-                    self.schedule(job["id"], self.transfer_pool, self.check_transfer)
+        while not self.stop.is_set():
+            with self.db() as db:
+                rows = db.execute(
+                    "SELECT id FROM jobs WHERE json_extract(payload, '$.state') = 'transfer_pending'"
+                ).fetchall()
+            for (key,) in rows:
+                self.schedule_check(key)
+            self.stop.wait(7)
 
-    def schedule(self, key, pool, function, *args):
-        if function != self.check_transfer:
-            pool.submit(function, key, *args)
-            return
+    def schedule_check(self, key):
         with self.lock:
             if key in self.active:
                 return
@@ -241,12 +281,12 @@ class Jobs:
 
         def task():
             try:
-                function(key, *args)
+                self.check_transfer(key)
             finally:
                 with self.lock:
                     self.active.discard(key)
 
-        pool.submit(task)
+        self.transfer_pool.submit(task)
 
     def transfer(self, url, password, files, title, suggested_destination):
         fingerprint = hashlib.sha256(json.dumps([url, sorted(item["id"] for item in files)]).encode()).hexdigest()
@@ -269,7 +309,7 @@ class Jobs:
                 return job
             job.update(state="transferring", message="正在向百度网盘提交所选文件。")
             self.put(job)
-            self.schedule(job["id"], self.transfer_pool, self.submit_transfer, url, password)
+            self.transfer_pool.submit(self.submit_transfer, job["id"], url, password)
         return self.get(job["id"])
 
     def submit_transfer(self, key, url, password):
@@ -287,50 +327,95 @@ class Jobs:
                 job["state"] = "transfer_failed"
                 self.put(job)
                 return
-        job.update(state="transfer_pending", check_until=time.time() + 120)
+            job["submit_issue"] = str(error)
+        job.update(state="transfer_pending", checked_count=0, check_until=time.time() + TRANSFER_CHECK_SECONDS)
         self.put(job)
-        self.check_transfer(key)
+        self.schedule_check(key)
+
+    def inspect_cloud(self, job, *, native=False):
+        expected = {unicodedata.normalize("NFC", item["name"]): item for item in job["files"]}
+        directories = [job["cloud"]]
+        matches = {}
+        visited = set()
+        issue = ""
+        while directories and len(visited) < 24 and len(matches) < len(expected):
+            directory = directories.pop()
+            if directory in visited:
+                continue
+            visited.add(directory)
+            remaining = job["check_until"] - time.time()
+            if remaining <= 0:
+                break
+            try:
+                timeout = min(12, remaining)
+                if native:
+                    result = self.fnos.run("baidu-netdisk", "ls", directory, "--limit", "1000", timeout=timeout)
+                else:
+                    result = self.baidu.run("ls", directory, timeout=timeout)
+                rows = entries(result)
+            except ServiceError as error:
+                return matches, str(error), error.code in {401, 403}
+            for raw in rows:
+                item = cloud_entry(raw, directory)
+                if not item:
+                    issue = "有网盘条目缺少有效的路径或文件名。"
+                    continue
+                if item["directory"]:
+                    directories.append(item["path"])
+                    continue
+                wanted = expected.get(unicodedata.normalize("NFC", item["name"]))
+                if wanted:
+                    if item["size"] != wanted["size"]:
+                        issue = "网盘中同名文件的大小与所选文件不符。"
+                    else:
+                        matches[wanted["name"]] = item["path"]
+        if directories and len(matches) < len(expected) and len(visited) >= 24:
+            issue = "转存目录层级过多，请核对网盘中的文件。"
+        return matches, issue, False
 
     def check_transfer(self, key):
         job = self.get(key)
         if job["state"] != "transfer_pending":
             return
-        expected = {item["name"]: item for item in job["files"]}
-        directories = [job["cloud"]]
-        matches = {}
-        visited = set()
-        try:
-            while directories and len(visited) < 24 and len(matches) < len(expected):
-                directory = directories.pop()
-                if directory in visited:
-                    continue
-                visited.add(directory)
-                for raw in entries(self.baidu.run("ls", directory, timeout=12)):
-                    item = parse_file(raw)
-                    if not item:
-                        continue
-                    path = PurePosixPath(item["path"])
-                    if not path.is_relative_to(PurePosixPath(job["cloud"])) or path.parent != PurePosixPath(directory):
-                        continue
-                    if item["directory"] and len(path.parts) <= 10:
-                        directories.append(item["path"])
-                    elif item["name"] in expected and item["size"] == expected[item["name"]]["size"]:
-                        matches[item["name"]] = item["path"]
-        except ServiceError:
-            return
-        if len(matches) == len(expected):
+        total = len(job["files"])
+        denied = False
+        if time.time() < job["check_until"]:
+            matches, issue, denied = self.inspect_cloud(job)
+            if len(matches) < total and self.fnos.enabled:
+                # Use a single complete listing from one account, never merge two partial results.
+                native, native_issue, native_denied = self.inspect_cloud(job, native=True)
+                if len(native) > len(matches):
+                    matches, issue = native, native_issue
+                elif native_denied and denied:
+                    issue += native_issue
+                denied = denied and native_denied
+            job.update(checked_count=len(matches), check_issue=issue)
             for item in job["files"]:
-                item["remote"] = matches[item["name"]]
-            job.update(state="saved", message="所选文件已转存。可以下载到 NAS。")
-            self.put(job)
+                item["remote"] = matches.get(item["name"])
+            if len(matches) == total:
+                job.update(state="saved", message="所选文件已转存。可以下载到 NAS。")
+                self.put(job)
+                return
+        message = f"网盘已核对 {job['checked_count']}/{total} 个文件。"
+        issue = job.get("submit_issue", "") + job.get("check_issue", "")
+        message += issue or "转存目录中暂未找到全部所选文件。"
+        if denied or time.time() >= job["check_until"]:
+            job["state"] = "transfer_unconfirmed"
+            if not denied:
+                message += "自动核对已超时，可稍后重新检查转存。"
+        job["message"] = message
+        self.put(job)
 
     def recheck(self, key):
         with self.lock:
             job = self.get(key)
-            if job["state"] == "transfer_pending" and key not in self.active:
-                job["check_until"] = time.time() + 120
+            if job["state"] in {"transfer_pending", "transfer_unconfirmed"} and key not in self.active:
+                job.update(
+                    state="transfer_pending", check_until=time.time() + TRANSFER_CHECK_SECONDS,
+                    message="正在重新核对网盘里的文件。",
+                )
                 self.put(job)
-                self.schedule(key, self.transfer_pool, self.check_transfer)
+                self.schedule_check(key)
             return job
 
     def download(self, key, destination):
@@ -357,7 +442,7 @@ class Jobs:
             control = threading.Event()
             self.download_controls[key] = control
             self.put(job)
-            self.schedule(key, self.download_pool, self.download_files, control)
+            self.download_pool.submit(self.download_files, key, control)
             return job
 
     def stop_download(self, key):
@@ -518,6 +603,8 @@ class Jobs:
         }
         if destination is not None:
             result["save_path"] = str(PurePosixPath(self.display_root) / destination)
-        if state == "transfer_pending":
-            result["can_recheck"] = job.get("check_until", 0) <= time.time()
+        if state in {"transfer_pending", "transfer_unconfirmed"}:
+            result["can_recheck"] = state == "transfer_unconfirmed"
+            for file, item in zip(result["files"], job["files"]):
+                file["confirmed"] = bool(item.get("remote"))
         return result

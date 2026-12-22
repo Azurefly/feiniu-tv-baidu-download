@@ -228,7 +228,7 @@ def entries(data):
     raise ServiceError("百度网盘返回的文件列表格式无法识别。")
 
 
-def parse_file(raw):
+def parse_file(raw, *, require_id=True):
     if not isinstance(raw, dict):
         return None
     path = raw.get("path") or raw.get("remote_path")
@@ -236,7 +236,7 @@ def parse_file(raw):
     file_id = str(raw.get("fsid") or raw.get("fs_id") or "")
     if not isinstance(path, str) or not path.startswith("/") or len(path) > 2048:
         return None
-    if not safe_name(name) or not re.fullmatch(r"[1-9][0-9]{0,23}", file_id):
+    if not safe_name(name) or (require_id and not re.fullmatch(r"[1-9][0-9]{0,23}", file_id)):
         return None
     if any(part in {".", ".."} for part in path.split("/")):
         return None

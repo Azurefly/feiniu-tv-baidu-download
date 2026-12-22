@@ -10,7 +10,7 @@
 
 ### 1. 下载部署文件
 
-在飞牛的 SSH 终端运行 `uname -m`。从同一个发布版本下载 `compose.yaml`、`SHA256SUMS` 和下表中的镜像压缩包，放到飞牛上的同一项目目录。下面的命令以 v1.0.2 为例。[GitHub Releases](https://github.com/Azurefly/feiniu-tv-baidu-download/releases/tag/v1.0.2)
+在飞牛的 SSH 终端运行 `uname -m`。从同一个发布版本下载 `compose.yaml`、`SHA256SUMS` 和下表中的镜像压缩包，放到飞牛上的同一项目目录。下面的命令以 v1.0.3 为例。[GitHub Releases](https://github.com/Azurefly/feiniu-tv-baidu-download/releases/tag/v1.0.3)
 
 | `uname -m` 输出 | 镜像压缩包 |
 | --- | --- |
@@ -34,7 +34,7 @@ NAS_WEB_PASSWORD=
 
 ```bash
 arch=amd64
-version=1.0.2
+version=1.0.3
 archive="feiniu-tv-baidu-download-linux-$arch.tar.gz"
 
 sudo docker compose --env-file .env config --quiet &&
@@ -88,6 +88,7 @@ sudo docker compose --env-file .env config --quiet &&
 | `NAS_MEDIA_DIR is missing a value` | 在项目目录的 `.env` 填写飞牛上已存在的绝对目录，启动时指定 `--env-file .env`。 |
 | 访问 `/var/run/docker.sock` 提示 `permission denied` | 在飞牛 SSH 终端用 `sudo docker compose ...` 执行部署命令。 |
 | 构建镜像时，镜像源返回 `401 Unauthorized` 或超时 | 使用上面的预构建镜像部署步骤。 |
+| 任务一直显示「等待网盘确认」 | 升级到 v1.0.3 后会自动重新核对旧任务。约两分钟后仍缺文件时，打开「任务」查看「转存待核实」的目录、文件和提示。处理授权问题或等网盘同步后点击「重新检查转存」，此操作只读取网盘目录。 |
 | 爱盼搜索报 HTTPS 握手失败，宿主机访问也出现 `curl (35)` | 给爱盼配置下方的搜索代理，或使用「粘贴百度分享」。 |
 | 飞牛授权提示过期或与入口不匹配 | 回到弹窗重新获取入口，打开新入口后在 5 分钟内填回新的授权码。 |
 | 飞牛原生接口返回 `403` | 在飞牛「我的账号 → 授权管理」检查百度网盘权限。权限已勾选时，确认当前 fnOS 授权网关支持百度网盘应用接口。[飞牛接口文档](https://github.com/fnnas-labs/fnos-cli-skill/blob/main/skills/fnos-cli/reference/baidu-netdisk.md) |
