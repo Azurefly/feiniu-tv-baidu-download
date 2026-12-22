@@ -61,6 +61,14 @@ jobs:
           printf '%s\n' 127.0.0.1 "$RUNNER_TEMP/media files" 'demo-$test' 'demo-$test' | bash install.sh
           cp .env "$RUNNER_TEMP/initial.env"
           bash install.sh </dev/null
+          # Re-run from another directory, before this release is available online.
+          # Only the image URL is redirected to the just-built archive.
+          bash ../scripts/package-setup.sh | sed 's|https://github.com/Azurefly/feiniu-tv-baidu-download/releases/download/v[$]version/|file://'"$PWD"'/|' > "$RUNNER_TEMP/setup.sh"
+          (
+            cd "$RUNNER_TEMP"
+            unset COMPOSE_PROJECT_NAME
+            bash -c "$(cat setup.sh)" </dev/null
+          )
           cmp .env "$RUNNER_TEMP/initial.env"
           curl --fail --retry 6 --retry-all-errors --retry-delay 1 http://127.0.0.1:8088/health
           curl --fail -u 'admin:demo-$test' -o /dev/null http://127.0.0.1:8088/
@@ -96,6 +104,8 @@ jobs:
           sha256sum feiniu-tv-baidu-download-linux-amd64.tar.gz feiniu-tv-baidu-download-linux-arm64.tar.gz > SHA256SUMS
           cp ../install.sh ../compose.yaml .
           printf '%s\n' "${RELEASE_TAG#v}" > VERSION
+          bash ../scripts/package-setup.sh > setup.sh
+          bash -n setup.sh
           zip -0 feiniu-tv-install.zip install.sh compose.yaml VERSION SHA256SUMS *.tar.gz
           unzip -tq feiniu-tv-install.zip
-          gh release upload "$RELEASE_TAG" feiniu-tv-install.zip *.tar.gz SHA256SUMS compose.yaml --clobber
+          gh release upload "$RELEASE_TAG" setup.sh feiniu-tv-install.zip *.tar.gz SHA256SUMS compose.yaml --clobber
