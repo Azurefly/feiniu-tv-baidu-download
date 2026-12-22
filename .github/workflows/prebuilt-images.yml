@@ -43,6 +43,27 @@ jobs:
           mkdir -p dist
           docker save "$image" | gzip -1 > "dist/feiniu-tv-baidu-download-linux-$ARCH.tar.gz"
           gzip -t "dist/feiniu-tv-baidu-download-linux-$ARCH.tar.gz"
+      - name: Check first install and upgrade with Docker Compose
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          cp compose.yaml install.sh dist/
+          cd dist
+          printf '%s\n' "${RELEASE_TAG#v}" > VERSION
+          sha256sum *.tar.gz > SHA256SUMS
+          mkdir -p "$RUNNER_TEMP/media files"
+          # Stand in for the first-run CLI download in this disposable CI volume.
+          export COMPOSE_PROJECT_NAME="install-test-$ARCH"
+          docker run --rm --network none -v "${COMPOSE_PROJECT_NAME}_media-data:/data" \
+            --entrypoint sh "feiniu-tv-baidu-download:${RELEASE_TAG#v}-$ARCH" \
+            -c 'mkdir -p /data/.local/bin && ln -s /bin/false /data/.local/bin/bdpan'
+          printf '%s\n' 127.0.0.1 "$RUNNER_TEMP/media files" 'demo-$test' 'demo-$test' | bash install.sh
+          cp .env "$RUNNER_TEMP/initial.env"
+          bash install.sh </dev/null
+          cmp .env "$RUNNER_TEMP/initial.env"
+          curl --fail --retry 6 --retry-all-errors --retry-delay 1 http://127.0.0.1:8088/health
+          curl --fail -u 'admin:demo-$test' -o /dev/null http://127.0.0.1:8088/
       - uses: actions/upload-artifact@v4
         with:
           name: image-${{ matrix.arch }}
@@ -56,12 +77,16 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source }}
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           pattern: image-*
           path: dist
           merge-multiple: true
-      - name: Upload both images and their checksums
+      - name: Assemble installer and upload release assets
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -69,4 +94,8 @@ jobs:
         working-directory: dist
         run: |
           sha256sum feiniu-tv-baidu-download-linux-amd64.tar.gz feiniu-tv-baidu-download-linux-arm64.tar.gz > SHA256SUMS
-          gh release upload "$RELEASE_TAG" feiniu-tv-baidu-download-linux-amd64.tar.gz feiniu-tv-baidu-download-linux-arm64.tar.gz SHA256SUMS --clobber
+          cp ../install.sh ../compose.yaml .
+          printf '%s\n' "${RELEASE_TAG#v}" > VERSION
+          zip -0 feiniu-tv-install.zip install.sh compose.yaml VERSION SHA256SUMS *.tar.gz
+          unzip -tq feiniu-tv-install.zip
+          gh release upload "$RELEASE_TAG" feiniu-tv-install.zip *.tar.gz SHA256SUMS compose.yaml --clobber
